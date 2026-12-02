@@ -83,12 +83,13 @@ jobs:
         working-directory: libavjs
         run: |
           cd configs
-          ./mkconfig.js h264-poc '["avformat","avcodec","protocol-jsfetch","demuxer-hls","demuxer-mpegts","demuxer-mp4","parser-h264","decoder-h264"]'
+          ./mkconfig.js h264-poc '["avformat","avcodec","demuxer-mpegts","demuxer-mp4","parser-h264","decoder-h264"]'
 
       - name: Build H.264 WebAssembly target
         working-directory: libavjs
         run: |
           make -j2 \
+            OPTFLAGS="-O3 -msimd128" \
             dist/libav-6.10.9.0-h264-poc.js \
             dist/libav-6.10.9.0-h264-poc.wasm.js
           test -f dist/libav-6.10.9.0-h264-poc.wasm.wasm

@@ -25,8 +25,19 @@ function loadLibAV(): Promise<void> {
   return libavLoader;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function nextAnimationFrame(): Promise<number> {
@@ -53,8 +64,8 @@ type MediaSegment = {
   key: string;
 };
 
-async function probePlaylist(url: string): Promise<HlsProbe> {
-  const response = await fetch(url, { cache: "no-store" });
+async function probePlaylist(url: string, signal?: AbortSignal): Promise<HlsProbe> {
+  const response = await fetch(url, { cache: "no-store", signal });
   if (!response.ok) throw new Error(`playlist HTTP ${response.status}`);
 
   const text = await response.text();
@@ -98,12 +109,15 @@ async function probePlaylist(url: string): Promise<HlsProbe> {
   };
 }
 
-async function resolveH264MediaPlaylist(url: string): Promise<{ probe: HlsProbe; diagnostic: string }> {
+async function resolveH264MediaPlaylist(
+  url: string,
+  signal?: AbortSignal,
+): Promise<{ probe: HlsProbe; diagnostic: string }> {
   let current = url;
   const trail: string[] = [];
 
   for (let depth = 0; depth < 3; depth++) {
-    const probe = await probePlaylist(current);
+    const probe = await probePlaylist(current, signal);
     trail.push(
       `${probe.kind} HTTP ${probe.status}${probe.contentType ? ` ${probe.contentType.split(";")[0]}` : ""}`,
     );
@@ -240,8 +254,12 @@ function sniffContainer(data: Uint8Array, firstUrl: string, hasInit: boolean): "
   );
 }
 
-async function fetchBytes(url: string, label: string): Promise<{ data: Uint8Array; contentType: string }> {
-  const response = await fetch(url, { cache: "no-store" });
+async function fetchBytes(
+  url: string,
+  label: string,
+  signal?: AbortSignal,
+): Promise<{ data: Uint8Array; contentType: string }> {
+  const response = await fetch(url, { cache: "no-store", signal });
   if (!response.ok) throw new Error(`${label} HTTP ${response.status}`);
 
   const data = new Uint8Array(await response.arrayBuffer());
@@ -253,7 +271,10 @@ async function fetchBytes(url: string, label: string): Promise<{ data: Uint8Arra
   };
 }
 
-async function buildMediaSnapshot(probe: HlsProbe): Promise<{
+async function buildMediaSnapshot(
+  probe: HlsProbe,
+  signal?: AbortSignal,
+): Promise<{
   data: Uint8Array;
   container: "mpegts" | "mp4";
   segmentCount: number;
@@ -262,31 +283,34 @@ async function buildMediaSnapshot(probe: HlsProbe): Promise<{
   seenKeys: string[];
   initUrl: string | null;
   targetDuration: number;
+  endList: boolean;
 }> {
   const parsed = parseMediaSegments(probe);
   if (!parsed.segments.length) throw new Error("media playlist contains no segment URIs");
 
   const selected = parsed.segments.slice(Math.max(0, parsed.segments.length - 3));
+  const initPromise = parsed.initUrl
+    ? fetchBytes(parsed.initUrl, "HLS init segment", signal)
+    : Promise.resolve(null);
+  const segmentPromises = selected.map((segment, index) =>
+    fetchBytes(segment.url, `HLS segment ${index + 1}`, signal),
+  );
+
+  const [initFetched, fetchedSegments] = await Promise.all([
+    initPromise,
+    Promise.all(segmentPromises),
+  ]);
+
   const parts: Uint8Array[] = [];
-  let initBytes: Uint8Array | null = null;
+  const initBytes = initFetched?.data ?? null;
+  if (initBytes) parts.push(initBytes);
 
-  if (parsed.initUrl) {
-    const init = await fetchBytes(parsed.initUrl, "HLS init segment");
-    initBytes = init.data;
-    parts.push(init.data);
-  }
-
-  let firstMedia: Uint8Array | null = null;
-  let firstContentType = "";
-  for (let i = 0; i < selected.length; i++) {
-    const fetched = await fetchBytes(selected[i].url, `HLS segment ${i + 1}`);
-    if (!firstMedia) {
-      firstMedia = fetched.data;
-      firstContentType = fetched.contentType;
-    }
+  for (const fetched of fetchedSegments) {
     parts.push(fetched.data);
   }
 
+  const firstMedia = fetchedSegments[0]?.data ?? null;
+  const firstContentType = fetchedSegments[0]?.contentType ?? "";
   if (!firstMedia) throw new Error("no media bytes fetched");
 
   const container = sniffContainer(initBytes || firstMedia, selected[0].url, !!initBytes);
@@ -302,6 +326,7 @@ async function buildMediaSnapshot(probe: HlsProbe): Promise<{
     seenKeys: parsed.segments.map((segment) => segment.key),
     initUrl: parsed.initUrl,
     targetDuration: parsed.targetDuration,
+    endList: parsed.endList,
   };
 }
 
@@ -360,7 +385,7 @@ function splitAdtsFrames(data: Uint8Array): AdtsFrame[] {
     if (!sampleRate || !channels || frameLength < 7 || offset + frameLength > data.length) break;
 
     out.push({
-      data: data.slice(offset, offset + frameLength),
+      data: data.subarray(offset, offset + frameLength),
       sampleRate,
       channels,
       audioObjectType,
@@ -441,14 +466,15 @@ class NativeAacAudio {
   // AudioDecoder typically emits one 1024-sample AAC frame at a time (~47/s
   // at 48 kHz). Creating an AudioBuffer + AudioBufferSourceNode for every one
   // of those callbacks is surprisingly expensive on Tesla Chromium, so batch
-  // several decoded frames before touching the Web Audio graph.
+  // several decoded frames into reusable staging buffers before touching Web Audio.
   private pendingAudio: {
     sampleRate: number;
     channels: number;
     startMediaSeconds: number;
     frames: number;
-    planes: Float32Array[][];
   } | null = null;
+  private stagingPlanes: Float32Array[] = [];
+  private stagingCapacity = 0;
   private readonly audioBatchFrames = 4096;
 
   private _status = "audio probe";
@@ -672,6 +698,25 @@ class NativeAacAudio {
     if (this.pendingAudio?.frames) this.flushAudioBatch();
   }
 
+  private ensureStagingCapacity(channels: number, requiredFrames: number, existingFrames: number): void {
+    if (this.stagingPlanes.length !== channels) {
+      const capacity = Math.max(this.audioBatchFrames + 2048, requiredFrames);
+      this.stagingPlanes = Array.from({ length: channels }, () => new Float32Array(capacity));
+      this.stagingCapacity = capacity;
+      return;
+    }
+    if (requiredFrames <= this.stagingCapacity) return;
+    const nextCapacity = Math.max(requiredFrames, this.stagingCapacity * 2);
+    for (let channel = 0; channel < channels; channel++) {
+      const next = new Float32Array(nextCapacity);
+      if (existingFrames > 0) {
+        next.set(this.stagingPlanes[channel].subarray(0, existingFrames));
+      }
+      this.stagingPlanes[channel] = next;
+    }
+    this.stagingCapacity = nextCapacity;
+  }
+
   private handleOutput(audioData: any): void {
     const context = this.context;
     if (!context || !this.gain) {
@@ -706,19 +751,22 @@ class NativeAacAudio {
           channels,
           startMediaSeconds: mediaSeconds,
           frames: 0,
-          planes: Array.from({ length: channels }, () => []),
         };
       }
 
+      const existingFrames = this.pendingAudio.frames;
+      this.ensureStagingCapacity(channels, existingFrames + frames, existingFrames);
+
       for (let channel = 0; channel < channels; channel++) {
-        const plane = new Float32Array(frames);
-        audioData.copyTo(plane, {
-          planeIndex: channel,
-          format: "f32-planar",
-        });
-        this.pendingAudio.planes[channel].push(plane);
+        audioData.copyTo(
+          this.stagingPlanes[channel].subarray(existingFrames, existingFrames + frames),
+          {
+            planeIndex: channel,
+            format: "f32-planar",
+          },
+        );
       }
-      this.pendingAudio.frames += frames;
+      this.pendingAudio.frames = existingFrames + frames;
 
       if (this.pendingAudio.frames >= this.audioBatchFrames) {
         this.flushAudioBatch();
@@ -748,12 +796,7 @@ class NativeAacAudio {
       const buffer = context.createBuffer(pending.channels, pending.frames, pending.sampleRate);
 
       for (let channel = 0; channel < pending.channels; channel++) {
-        const destination = buffer.getChannelData(channel);
-        let offset = 0;
-        for (const plane of pending.planes[channel]) {
-          destination.set(plane, offset);
-          offset += plane.length;
-        }
+        buffer.getChannelData(channel).set(this.stagingPlanes[channel].subarray(0, pending.frames));
       }
 
       const mediaSeconds = pending.startMediaSeconds;
@@ -775,6 +818,9 @@ class NativeAacAudio {
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(gain);
+      source.onended = () => {
+        source.disconnect();
+      };
       source.start(startAt, offsetSeconds);
       this.scheduledAudioBatches++;
       this.scheduledAudioSeconds += buffer.duration - offsetSeconds;
@@ -814,6 +860,8 @@ class NativeAacAudio {
     }
     this.gain = null;
     this.pendingAudio = null;
+    this.stagingPlanes = [];
+    this.stagingCapacity = 0;
     this.baseMediaSeconds = null;
     this.scheduledUntil = 0;
     this.discardedAudioSeconds = 0;
@@ -826,20 +874,47 @@ class NativeAacAudio {
 }
 
 class YuvRenderer {
-  private gl: WebGLRenderingContext;
+  private gl: WebGLRenderingContext | WebGL2RenderingContext;
+  private gl2: WebGL2RenderingContext | null;
   private program: WebGLProgram;
   private textures: WebGLTexture[];
   private textureSizes: Array<[number, number] | null> = [null, null, null];
+  private scratchPlanes: Array<Uint8Array | null> = [null, null, null];
+  private isHdUniform: WebGLUniformLocation | null;
+  private lastIsHd: boolean | null = null;
   private viewportKey = "";
+  private cssWidth = 0;
+  private cssHeight = 0;
+  private resizeObserver: ResizeObserver | null = null;
+  readonly backend: "GL2" | "GL1";
 
   constructor(private canvas: HTMLCanvasElement) {
-    const gl = canvas.getContext("webgl", {
+    const attrs: WebGLContextAttributes = {
       alpha: false,
       antialias: false,
+      depth: false,
+      stencil: false,
       preserveDrawingBuffer: false,
-    });
+      powerPreference: "high-performance",
+    };
+    const gl2 = canvas.getContext("webgl2", attrs);
+    const gl = gl2 ?? canvas.getContext("webgl", attrs);
     if (!gl) throw new Error("WebGL unavailable");
     this.gl = gl;
+    this.gl2 = gl2;
+    this.backend = gl2 ? "GL2" : "GL1";
+
+    this.cssWidth = canvas.clientWidth;
+    this.cssHeight = canvas.clientHeight;
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        this.cssWidth = entry.contentRect.width;
+        this.cssHeight = entry.contentRect.height;
+      });
+      this.resizeObserver.observe(canvas);
+    }
 
     const vertex = `
       attribute vec2 aPos;
@@ -856,16 +931,22 @@ class YuvRenderer {
       uniform sampler2D yTex;
       uniform sampler2D uTex;
       uniform sampler2D vTex;
+      uniform float uIsHd;
       void main() {
-        float y = texture2D(yTex, vUV).r;
-        float u = texture2D(uTex, vUV).r - 0.5;
-        float v = texture2D(vTex, vUV).r - 0.5;
-        gl_FragColor = vec4(
+        float y = (texture2D(yTex, vUV).r - 0.062745) * 1.164384;
+        float u = (texture2D(uTex, vUV).r - 0.501961) * 1.138393;
+        float v = (texture2D(vTex, vUV).r - 0.501961) * 1.138393;
+        vec3 rgb601 = vec3(
           y + 1.402 * v,
           y - 0.344136 * u - 0.714136 * v,
-          y + 1.772 * u,
-          1.0
+          y + 1.772 * u
         );
+        vec3 rgb709 = vec3(
+          y + 1.5748 * v,
+          y - 0.187324 * u - 0.468124 * v,
+          y + 1.8556 * u
+        );
+        gl_FragColor = vec4(mix(rgb601, rgb709, uIsHd), 1.0);
       }
     `;
 
@@ -890,6 +971,7 @@ class YuvRenderer {
     }
     this.program = program;
     gl.useProgram(program);
+    this.isHdUniform = gl.getUniformLocation(program, "uIsHd");
 
     const buffer = gl.createBuffer();
     if (!buffer) throw new Error("Could not create WebGL buffer");
@@ -916,37 +998,65 @@ class YuvRenderer {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   }
 
-  private plane(frame: any, index: number, width: number, height: number): Uint8Array {
-    const layout = frame.layout?.[index];
-    if (!layout) throw new Error(`Decoded frame is missing YUV plane ${index}`);
-
+  private packPlaneWebGL1(frame: any, index: number, width: number, height: number, layout: any): Uint8Array {
     if (layout.stride === width) {
       return frame.data.subarray(layout.offset, layout.offset + width * height);
     }
 
-    const out = new Uint8Array(width * height);
+    const needed = width * height;
+    let out = this.scratchPlanes[index];
+    if (!out || out.byteLength !== needed) {
+      out = new Uint8Array(needed);
+      this.scratchPlanes[index] = out;
+    }
+    const src: Uint8Array = frame.data;
+    const baseOffset: number = layout.offset;
+    const stride: number = layout.stride;
     for (let y = 0; y < height; y++) {
-      out.set(
-        frame.data.subarray(layout.offset + y * layout.stride, layout.offset + y * layout.stride + width),
-        y * width,
-      );
+      const rowStart = baseOffset + y * stride;
+      out.set(src.subarray(rowStart, rowStart + width), y * width);
     }
     return out;
   }
 
-  private upload(unit: number, width: number, height: number, data: Uint8Array): void {
+  private uploadPlane(frame: any, unit: number, width: number, height: number): void {
+    const layout = frame.layout?.[unit];
+    if (!layout) throw new Error(`Decoded frame is missing YUV plane ${unit}`);
+
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, this.textures[unit]);
 
     const oldSize = this.textureSizes[unit];
-    if (!oldSize || oldSize[0] !== width || oldSize[1] !== height) {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, width, height, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, data);
-      this.textureSizes[unit] = [width, height];
+    const resized = !oldSize || oldSize[0] !== width || oldSize[1] !== height;
+
+    if (this.gl2) {
+      // Zero-copy upload: WebGL2 UNPACK_ROW_LENGTH handles FFmpeg stride padding
+      // directly on the GPU without per-frame CPU row copies or GC allocations.
+      const gl2 = this.gl2;
+      const requiredBytes = height > 0 ? (height - 1) * layout.stride + width : 0;
+      const endOffset = Math.min(
+        frame.data.byteLength,
+        layout.offset + Math.max(requiredBytes, layout.stride * height),
+      );
+      const data = frame.data.subarray(layout.offset, endOffset);
+      gl2.pixelStorei(gl2.UNPACK_ROW_LENGTH, layout.stride === width ? 0 : layout.stride);
+      if (resized) {
+        gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.R8, width, height, 0, gl2.RED, gl2.UNSIGNED_BYTE, data);
+        this.textureSizes[unit] = [width, height];
+      } else {
+        gl2.texSubImage2D(gl2.TEXTURE_2D, 0, 0, 0, width, height, gl2.RED, gl2.UNSIGNED_BYTE, data);
+      }
       return;
     }
 
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.LUMINANCE, gl.UNSIGNED_BYTE, data);
+    const data = this.packPlaneWebGL1(frame, unit, width, height, layout);
+    if (resized) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, width, height, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, data);
+      this.textureSizes[unit] = [width, height];
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.LUMINANCE, gl.UNSIGNED_BYTE, data);
+    }
   }
 
   render(frame: any): void {
@@ -959,12 +1069,22 @@ class YuvRenderer {
     const chromaWidth = width >> 1;
     const chromaHeight = height >> 1;
 
-    this.upload(0, width, height, this.plane(frame, 0, width, height));
-    this.upload(1, chromaWidth, chromaHeight, this.plane(frame, 1, chromaWidth, chromaHeight));
-    this.upload(2, chromaWidth, chromaHeight, this.plane(frame, 2, chromaWidth, chromaHeight));
+    this.uploadPlane(frame, 0, width, height);
+    this.uploadPlane(frame, 1, chromaWidth, chromaHeight);
+    this.uploadPlane(frame, 2, chromaWidth, chromaHeight);
 
-    const pixelWidth = Math.max(1, Math.round(this.canvas.clientWidth));
-    const pixelHeight = Math.max(1, Math.round(this.canvas.clientHeight));
+    const isHd = height >= 720;
+    if (isHd !== this.lastIsHd && this.isHdUniform) {
+      this.gl.uniform1f(this.isHdUniform, isHd ? 1.0 : 0.0);
+      this.lastIsHd = isHd;
+    }
+
+    if (this.cssWidth <= 0 || this.cssHeight <= 0) {
+      this.cssWidth = this.canvas.clientWidth;
+      this.cssHeight = this.canvas.clientHeight;
+    }
+    const pixelWidth = Math.max(1, Math.round(this.cssWidth));
+    const pixelHeight = Math.max(1, Math.round(this.cssHeight));
     if (this.canvas.width !== pixelWidth || this.canvas.height !== pixelHeight) {
       this.canvas.width = pixelWidth;
       this.canvas.height = pixelHeight;
@@ -987,7 +1107,6 @@ class YuvRenderer {
       this.viewportKey = viewportKey;
     }
 
-    gl.useProgram(this.program);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -1007,6 +1126,8 @@ export class WasmHlsPlayer {
   private isPaused = false;
   private isMuted = false;
   private audio: NativeAacAudio | null = null;
+  private abortController: AbortController | null = null;
+  private wakeDecode: (() => void) | null = null;
 
   constructor(private canvas: HTMLCanvasElement) {}
 
@@ -1017,6 +1138,7 @@ export class WasmHlsPlayer {
   play(): void {
     this.isPaused = false;
     this.audio?.resume();
+    this.wakeDecode?.();
   }
 
   pause(): void {
@@ -1041,6 +1163,10 @@ export class WasmHlsPlayer {
   stop(): void {
     this.generation++;
     this.isPaused = false;
+    this.abortController?.abort();
+    this.abortController = null;
+    this.wakeDecode?.();
+    this.wakeDecode = null;
     this.audio?.stop();
     this.audio = null;
     this.renderer?.clear();
@@ -1057,6 +1183,9 @@ export class WasmHlsPlayer {
   async load(url: string): Promise<void> {
     this.stop();
     const generation = this.generation;
+    const abortController = new AbortController();
+    this.abortController = abortController;
+    const { signal } = abortController;
 
     // Prime native audio while this call is still on the channel-click gesture;
     // Chromium may otherwise leave AudioContext suspended by autoplay policy.
@@ -1084,67 +1213,161 @@ export class WasmHlsPlayer {
     let hlsDiagnostic = "probe unavailable";
     let mediaProbe: HlsProbe;
     try {
-      const resolved = await resolveH264MediaPlaylist(url);
+      const resolved = await resolveH264MediaPlaylist(url, signal);
       hlsDiagnostic = resolved.diagnostic;
       mediaProbe = resolved.probe;
       emitStatus({ message: `WASM beta: ${hlsDiagnostic} · fetching media segments…` });
     } catch (error) {
+      if (generation !== this.generation || signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`HLS probe failed: ${message}`);
     }
 
     let snapshot: Awaited<ReturnType<typeof buildMediaSnapshot>>;
     try {
-      snapshot = await buildMediaSnapshot(mediaProbe);
+      snapshot = await buildMediaSnapshot(mediaProbe, signal);
     } catch (error) {
+      if (generation !== this.generation || signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`HLS media fetch failed (${hlsDiagnostic}): ${message}`);
     }
-    if (generation !== this.generation) return;
+    if (generation !== this.generation || signal.aborted) return;
 
     const readerName = `wasm-live-${generation}.${snapshot.container === "mpegts" ? "ts" : "mp4"}`;
     await libav.mkreaderdev(readerName);
     await libav.ff_reader_dev_send(readerName, snapshot.data);
 
     const seen = new Set<string>(snapshot.seenKeys);
+    const seenOrder: string[] = [...snapshot.seenKeys];
+    const markSeen = (key: string): void => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      seenOrder.push(key);
+      if (seenOrder.length > 200) {
+        const oldest = seenOrder.shift();
+        if (oldest !== undefined) seen.delete(oldest);
+      }
+    };
+
     let currentInitUrl = snapshot.initUrl;
     let feedPromise: Promise<void> | null = null;
     let deliveredSegments = snapshot.segmentCount;
+
+    type PrefetchedChunk = { data: Uint8Array | null; isSegment: boolean };
+    const prefetchQueue: PrefetchedChunk[] = [];
+    let prefetchBytes = 0;
+    const maxPrefetchChunks = 2;
+    const maxPrefetchBytes = 12 * 1024 * 1024;
+    let prefetchDone = snapshot.endList;
+    if (prefetchDone) {
+      prefetchQueue.push({ data: null, isSegment: false });
+    }
+
+    let wakePrefetch: (() => void) | null = null;
+    let wakeReader: (() => void) | null = null;
+    const notifyPrefetch = (): void => {
+      const fn = wakePrefetch;
+      wakePrefetch = null;
+      fn?.();
+    };
+    const notifyReader = (): void => {
+      const fn = wakeReader;
+      wakeReader = null;
+      fn?.();
+    };
+    signal.addEventListener("abort", () => {
+      notifyPrefetch();
+      notifyReader();
+    }, { once: true });
+
+    // Background HLS segment prefetcher: keeps 1-2 upcoming segments buffered
+    // so libav.onread receives bytes immediately without stalling demux on HTTP.
+    const prefetchLoop = async (): Promise<void> => {
+      let retryDelayMs = 500;
+      while (generation === this.generation && !signal.aborted && !prefetchDone) {
+        if (prefetchQueue.length >= maxPrefetchChunks || prefetchBytes >= maxPrefetchBytes) {
+          await new Promise<void>((resolve) => {
+            wakePrefetch = resolve;
+          });
+          continue;
+        }
+
+        try {
+          const latestProbe = await probePlaylist(mediaProbe.url, signal);
+          if (generation !== this.generation || signal.aborted) break;
+          const parsed = parseMediaSegments(latestProbe);
+          retryDelayMs = 500;
+
+          if (parsed.initUrl && parsed.initUrl !== currentInitUrl) {
+            const init = await fetchBytes(parsed.initUrl, "HLS init segment", signal);
+            if (generation !== this.generation || signal.aborted) break;
+            currentInitUrl = parsed.initUrl;
+            prefetchQueue.push({ data: init.data, isSegment: false });
+            prefetchBytes += init.data.byteLength;
+            notifyReader();
+            continue;
+          }
+
+          const pending = parsed.segments.filter((segment) => !seen.has(segment.key));
+          if (pending.length) {
+            const slots = Math.max(1, maxPrefetchChunks - prefetchQueue.length);
+            const toFetch = pending.slice(0, slots);
+            const fetchedList = await Promise.all(
+              toFetch.map((segment) => fetchBytes(segment.url, `HLS segment ${segment.sequence}`, signal)),
+            );
+            if (generation !== this.generation || signal.aborted) break;
+
+            for (let i = 0; i < toFetch.length; i++) {
+              const data = fetchedList[i].data;
+              markSeen(toFetch[i].key);
+              prefetchQueue.push({ data, isSegment: true });
+              prefetchBytes += data.byteLength;
+            }
+            notifyReader();
+            continue;
+          }
+
+          if (parsed.endList) {
+            prefetchDone = true;
+            prefetchQueue.push({ data: null, isSegment: false });
+            notifyReader();
+            break;
+          }
+
+          const target = parsed.targetDuration || snapshot.targetDuration || 2;
+          await sleep(Math.max(400, Math.min(2500, target * 400)), signal);
+        } catch {
+          if (generation !== this.generation || signal.aborted) break;
+          await sleep(retryDelayMs, signal);
+          retryDelayMs = Math.min(3000, retryDelayMs * 2);
+        }
+      }
+    };
+    void prefetchLoop();
 
     const feedMore = (): Promise<void> => {
       if (feedPromise) return feedPromise;
 
       feedPromise = (async () => {
-        while (generation === this.generation) {
-          const latestProbe = await probePlaylist(mediaProbe.url);
-          const parsed = parseMediaSegments(latestProbe);
-
-          if (parsed.initUrl && parsed.initUrl !== currentInitUrl) {
-            const init = await fetchBytes(parsed.initUrl, "HLS init segment");
-            await libav.ff_reader_dev_send(readerName, init.data);
-            currentInitUrl = parsed.initUrl;
+        while (generation === this.generation && !signal.aborted) {
+          if (prefetchQueue.length) {
+            const next = prefetchQueue.shift()!;
+            if (next.data) prefetchBytes = Math.max(0, prefetchBytes - next.data.byteLength);
+            notifyPrefetch();
+            await libav.ff_reader_dev_send(readerName, next.data);
+            if (next.isSegment) deliveredSegments++;
             return;
           }
 
-          const pending = parsed.segments.filter((segment) => !seen.has(segment.key));
-          if (pending.length) {
-            for (const segment of pending) {
-              const fetched = await fetchBytes(segment.url, `HLS segment ${segment.sequence}`);
-              if (generation !== this.generation) return;
-              await libav.ff_reader_dev_send(readerName, fetched.data);
-              seen.add(segment.key);
-              deliveredSegments++;
-            }
-            return;
-          }
-
-          if (parsed.endList) {
+          if (prefetchDone) {
             await libav.ff_reader_dev_send(readerName, null);
             return;
           }
 
-          const target = parsed.targetDuration || snapshot.targetDuration || 2;
-          await sleep(Math.max(500, Math.min(3000, target * 500)));
+          notifyPrefetch();
+          await new Promise<void>((resolve) => {
+            wakeReader = resolve;
+          });
         }
 
         try {
@@ -1173,6 +1396,7 @@ export class WasmHlsPlayer {
     try {
       [formatContext, streams] = await libav.ff_init_demuxer_file(readerName);
     } catch (error) {
+      if (generation !== this.generation || signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`Could not open live ${snapshot.container} stream (${snapshot.diagnostic}): ${message}`);
     }
@@ -1246,6 +1470,22 @@ export class WasmHlsPlayer {
     const presentationTimes: number[] = [];
     const rafTimes: number[] = [];
 
+    const waitForWork = (maxMs: number): Promise<void> => {
+      if (generation !== this.generation || signal.aborted) return Promise.resolve();
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (this.wakeDecode === done) this.wakeDecode = null;
+          resolve();
+        };
+        const timer = setTimeout(done, maxMs);
+        this.wakeDecode = done;
+      });
+    };
+
     // rAF-budget presenter. The browser gives us a stable 60 Hz callback in the
     // Tesla, and the decoder tells us the source cadence. Accumulate real rAF
     // time and consume exactly one source-frame interval per presentation.
@@ -1308,6 +1548,7 @@ export class WasmHlsPlayer {
         // Audio no longer controls frame-by-frame cadence. It only establishes
         // the initial phase above; source PTS/rAF determine ongoing 30 fps.
         const queued = frameQueue.shift()!;
+        this.wakeDecode?.();
         cadenceBudgetMs = Math.max(0, cadenceBudgetMs - estimatedFrameMs);
 
           const renderStart = performance.now();
@@ -1343,7 +1584,7 @@ export class WasmHlsPlayer {
             const a = this.audio?.audioStats;
 
             emitStatus({
-              message: `WASM beta · ${queued.frame.width}×${queued.frame.height} · ${displayFps.toFixed(1)} display fps · ${sourceFps.toFixed(1)} source fps · ${rafFps.toFixed(1)} rAF fps · ${decodeFps.toFixed(1)} decode fps · render ${renderMsEma.toFixed(1)}ms · ${droppedFrames} dropped · q${frameQueue.length} · pre ${startupSkipped} · AV ${avDriftMs >= 0 ? "+" : ""}${avDriftMs.toFixed(0)}ms · init ${initialSyncMs >= 0 ? "+" : ""}${initialSyncMs.toFixed(0)}ms · audio ${a?.aheadMs ?? 0}ms ahead/${a?.discardedMs ?? 0}ms late · aq${a?.decoderQueue ?? 0} · vpk${compressedVideoQueue.length} · live HLS · ${this.audio?.status ?? "video only"}`,
+              message: `WASM beta · ${this.renderer?.backend ?? "GL"} · ${queued.frame.width}×${queued.frame.height} · ${displayFps.toFixed(1)} display fps · ${sourceFps.toFixed(1)} source fps · ${rafFps.toFixed(1)} rAF fps · ${decodeFps.toFixed(1)} decode fps · render ${renderMsEma.toFixed(1)}ms · ${droppedFrames} dropped · q${frameQueue.length} · pf${prefetchQueue.length} · pre ${startupSkipped} · AV ${avDriftMs >= 0 ? "+" : ""}${avDriftMs.toFixed(0)}ms · init ${initialSyncMs >= 0 ? "+" : ""}${initialSyncMs.toFixed(0)}ms · audio ${a?.aheadMs ?? 0}ms ahead/${a?.discardedMs ?? 0}ms late · aq${a?.decoderQueue ?? 0} · vpk${compressedVideoQueue.length} · live HLS · ${this.audio?.status ?? "video only"}`,
               frames: presentedFrames,
               decodedFrames,
               droppedFrames,
@@ -1356,6 +1597,8 @@ export class WasmHlsPlayer {
               renderMs: renderMsEma,
               frameMs: estimatedFrameMs,
               queueDepth: frameQueue.length,
+              prefetchedSegments: prefetchQueue.length,
+              rendererBackend: this.renderer?.backend,
               avDriftMs,
               initialSyncMs,
               startupSkipped,
@@ -1371,7 +1614,7 @@ export class WasmHlsPlayer {
     requestAnimationFrame(present);
 
     emitStatus({
-      message: `WASM beta: decoding H.264 · shared-clock source-cadence rAF queue · ${this.audio?.status ?? "video only"} · ${snapshot.segmentCount}-segment startup buffer${snapshot.seconds ? ` / ~${snapshot.seconds.toFixed(1)}s` : ""}`,
+      message: `WASM beta: decoding H.264 (${this.renderer.backend}) · shared-clock source-cadence rAF queue · ${this.audio?.status ?? "video only"} · ${snapshot.segmentCount}-segment startup buffer${snapshot.seconds ? ` / ~${snapshot.seconds.toFixed(1)}s` : ""}`,
       width: stream.codecpar?.width,
       height: stream.codecpar?.height,
     });
@@ -1401,14 +1644,14 @@ export class WasmHlsPlayer {
     };
 
     while (generation === this.generation) {
-      while (this.isPaused && generation === this.generation) await sleep(50);
+      while (this.isPaused && generation === this.generation) await waitForWork(200);
       if (generation !== this.generation) break;
 
-      // Only decode the compressed packets needed to keep a small video
-      // presentation cushion. Critically, this no longer blocks DEMUX, which
-      // also delivers AAC. A full decoded-video queue is not an audio throttle.
-      if (compressedVideoQueue.length && frameQueue.length < 12) {
-        const batch = compressedVideoQueue.splice(0, 10);
+      // Only decode small batches of compressed packets to keep a lean video
+      // presentation cushion. Small batches (3 packets) keep worker turn-around
+      // short so AAC demux is never starved and IPC bursts stay small.
+      if (compressedVideoQueue.length && frameQueue.length < 10) {
+        const batch = compressedVideoQueue.splice(0, 3);
         for (const p of batch) compressedVideoBytes -= p.data?.byteLength || 0;
         const decodeStart = performance.now();
         const frames = await libav.ff_decode_multi(codecContext, packet, frame, batch, {
@@ -1435,7 +1678,7 @@ export class WasmHlsPlayer {
           emitStatus({ message: "WASM beta: stream ended (HLS source reached EOF)" });
           break;
         }
-        await sleep(10);
+        await waitForWork(50);
         continue;
       }
 
@@ -1446,11 +1689,11 @@ export class WasmHlsPlayer {
       const audioAhead = this.audio?.bufferedAheadSeconds ?? 0;
       const needsAudio = !!audioStream && syncState !== "waiting";
       const shouldReadAhead = syncState === "waiting" || (needsAudio && audioAhead < 0.8);
-      const videoNeedsPackets = compressedVideoQueue.length < 10 && frameQueue.length < 18;
+      const videoNeedsPackets = compressedVideoQueue.length < 12 && frameQueue.length < 14;
 
       if (compressedVideoBytes >= 12 * 1024 * 1024 ||
           (!shouldReadAhead && !videoNeedsPackets)) {
-        await sleep(10);
+        await waitForWork(50);
         continue;
       }
 

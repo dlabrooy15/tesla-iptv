@@ -19,12 +19,27 @@ export class Player {
   private ctx: CanvasRenderingContext2D | null;
   private hls: Hls | null = null;
   private raf = 0;
+  private vfc = 0;
+  private cssWidth = 0;
+  private cssHeight = 0;
+  private resizeObserver: ResizeObserver | null = null;
   private lastUrl: string | null = null;
 
   constructor(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
     this.video = video;
     this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
+    this.ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+    this.cssWidth = canvas.clientWidth;
+    this.cssHeight = canvas.clientHeight;
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        this.cssWidth = entry.contentRect.width;
+        this.cssHeight = entry.contentRect.height;
+      });
+      this.resizeObserver.observe(canvas);
+    }
   }
 
   get url(): string | null {
@@ -93,42 +108,79 @@ export class Player {
     else this.stopBlit();
   }
 
-  private startBlit(): void {
+  private drawFrame(): void {
     const v = this.video;
     const c = this.canvas;
     const ctx = this.ctx;
     if (!ctx) return;
 
-    const blit = () => {
-      const w = c.clientWidth;
-      const h = c.clientHeight;
-      if (w > 0 && h > 0 && v.videoWidth > 0 && v.videoHeight > 0) {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const pw = Math.round(w * dpr);
-        const ph = Math.round(h * dpr);
-        if (c.width !== pw || c.height !== ph) {
-          c.width = pw;
-          c.height = ph;
-        }
-        // Contain-fit the frame, letterboxed on black.
-        const s = Math.min(pw / v.videoWidth, ph / v.videoHeight);
-        const dw = v.videoWidth * s;
-        const dh = v.videoHeight * s;
-        const dx = (pw - dw) / 2;
-        const dy = (ph - dh) / 2;
-        ctx.fillStyle = "#000";
-        ctx.fillRect(0, 0, pw, ph);
-        ctx.drawImage(v, dx, dy, dw, dh);
+    if (this.cssWidth <= 0 || this.cssHeight <= 0) {
+      this.cssWidth = c.clientWidth;
+      this.cssHeight = c.clientHeight;
+    }
+    const w = this.cssWidth;
+    const h = this.cssHeight;
+    if (w > 0 && h > 0 && v.videoWidth > 0 && v.videoHeight > 0) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const pw = Math.round(w * dpr);
+      const ph = Math.round(h * dpr);
+      if (c.width !== pw || c.height !== ph) {
+        c.width = pw;
+        c.height = ph;
       }
+      // Contain-fit the frame, letterboxed on black.
+      const s = Math.min(pw / v.videoWidth, ph / v.videoHeight);
+      const dw = v.videoWidth * s;
+      const dh = v.videoHeight * s;
+      const dx = (pw - dw) / 2;
+      const dy = (ph - dh) / 2;
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, pw, ph);
+      ctx.drawImage(v, dx, dy, dw, dh);
+    }
+  }
+
+  private startBlit(): void {
+    this.stopBlit();
+    const v = this.video as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+    if (!this.ctx) return;
+
+    if (typeof v.requestVideoFrameCallback === "function") {
+      this.drawFrame();
+      const onFrame = () => {
+        this.drawFrame();
+        this.vfc = v.requestVideoFrameCallback!(onFrame);
+      };
+      this.vfc = v.requestVideoFrameCallback(onFrame);
+      return;
+    }
+
+    const blit = () => {
+      this.drawFrame();
       this.raf = requestAnimationFrame(blit);
     };
     this.raf = requestAnimationFrame(blit);
   }
 
   private stopBlit(): void {
-    cancelAnimationFrame(this.raf);
-    this.raf = 0;
-    if (this.ctx) this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    if (this.raf) {
+      cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    }
+    if (this.vfc) {
+      const v = this.video as HTMLVideoElement & {
+        cancelVideoFrameCallback?: (id: number) => void;
+      };
+      v.cancelVideoFrameCallback?.(this.vfc);
+      this.vfc = 0;
+    }
+    if (this.ctx) {
+      this.ctx.fillStyle = "#000";
+      this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    }
   }
 
   play(): void {
