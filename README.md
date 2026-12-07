@@ -111,6 +111,15 @@ the video codec, audio codec, and container. HEVC is labeled "may be slow".
 H.264, AAC, MP3, Opus, AC-3, and E-AC-3 are the audio/video codecs the WASM
 build includes. Resume position is saved per title.
 
+### Live program guide
+
+With an Xtream login, **Guide** opens a timeline for the live channels. It asks
+the panel for `get_short_epg` only for rows on screen (six programs each),
+keeps that in memory for about 10 minutes, and loads again when a show ends.
+Titles and descriptions are base64. Times are shown in the browser's time zone.
+If the panel request fails, the same URL is tried through the stream relay.
+The channel list and the player show a compact Now · Next line.
+
 ## Default channel list
 
 The app ships with a bundled default playlist (`public/channels.m3u`) of

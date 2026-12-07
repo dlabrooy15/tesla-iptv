@@ -12,6 +12,7 @@ import {
   fetchVodTitles,
   fetchXtreamLive,
   groupByGroup,
+  xtreamApiUrl,
   parseXtreamConfig,
   readProgress,
   writeProgress,
@@ -20,6 +21,15 @@ import {
   type Channel,
   type XtreamConfig,
 } from "./iptv";
+import {
+  EpgCache,
+  epgLine,
+  fetchShortEpg,
+  formatEpgRange,
+  nowAndNext,
+  xtreamStreamId,
+  type EpgProgram,
+} from "./epg";
 import { Player } from "./player";
 import {
   readRelayBase,
@@ -48,6 +58,19 @@ const els = {
   seekEnd: $<HTMLElement>("#seek-end"),
   status: $<HTMLElement>("#status"),
   count: $<HTMLElement>("#count"),
+  guideView: $<HTMLElement>("#guide-view"),
+  guideSegments: $<HTMLElement>("#guide-segments"),
+  guideNow: $<HTMLButtonElement>("#guide-now"),
+  guideScroll: $<HTMLElement>("#guide-scroll"),
+  guideCanvas: $<HTMLElement>("#guide-canvas"),
+  epgSheet: $<HTMLElement>("#epg-sheet"),
+  epgKicker: $<HTMLElement>("#epg-kicker"),
+  epgTitle: $<HTMLElement>("#epg-title"),
+  epgTime: $<HTMLElement>("#epg-time"),
+  epgDesc: $<HTMLElement>("#epg-desc"),
+  epgWatch: $<HTMLButtonElement>("#epg-watch"),
+  epgBackdrop: $<HTMLButtonElement>("#epg-backdrop"),
+  playerEpg: $<HTMLElement>("#player-epg"),
   video: $<HTMLVideoElement>("#video"),
   canvas: $<HTMLCanvasElement>("#canvas"),
   wasmCanvas: $<HTMLCanvasElement>("#wasm-canvas"),
@@ -122,6 +145,15 @@ let playingFile: { id: string } | null = null;
 let scrubbing = false;
 let lastProgressSave = 0;
 const collapsedGroups = new Set<string>();
+const epgCache = new EpgCache();
+let guideCategory = "All";
+let guideOpen = false;
+let guideTimer = 0;
+const GUIDE_ROW = 78;
+const GUIDE_SLOT = 148;
+const GUIDE_LANE = 156;
+const GUIDE_HALF = 30 * 60 * 1000;
+const GUIDE_SPAN = 6 * 60 * 60 * 1000;
 const groupPage = new Map<string, number>();
 
 function setStatus(msg: string): void {
@@ -180,6 +212,7 @@ function setXtreamChrome(on: boolean): void {
   if (!on) {
     library = "live";
     browse = { library: "live" };
+    closeGuide();
     els.search.placeholder = "Search channels";
   }
 }
@@ -445,13 +478,78 @@ function channelItem(ch: Channel): HTMLLIElement {
     logo.append(img);
   }
 
+  const wrap = document.createElement("span");
+  wrap.className = "name-wrap";
   const name = document.createElement("span");
   name.className = "name";
   name.textContent = ch.name;
-
-  li.append(logo, name);
+  const epg = document.createElement("span");
+  epg.className = "epg-line";
+  const streamId = xtreamStreamId(ch.id);
+  if (streamId) {
+    li.dataset.streamId = streamId;
+    const cached = epgCache.peek(streamId);
+    epg.innerHTML = cached ? epgHtml(cached) : "";
+    epg.hidden = !cached;
+    epgObserver.observe(li);
+  } else {
+    epg.hidden = true;
+  }
+  wrap.append(name, epg);
+  li.append(logo, wrap);
   li.addEventListener("click", () => showPlayer(ch));
   return li;
+}
+
+function epgHtml(programs: EpgProgram[], now = Date.now()): string {
+  const pair = nowAndNext(programs, now);
+  if (!pair.now && !pair.next) return "";
+  const current = pair.now?.title ?? "Up next";
+  const next = pair.next ? ` · <b>Next</b> ${escapeHtml(pair.next.title)}` : "";
+  return `<b>Now</b> ${escapeHtml(current)}${next}`;
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[char] || char));
+}
+
+const epgObserver = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    const streamId = (entry.target as HTMLElement).dataset.streamId;
+    if (streamId) void ensureEpg(streamId);
+  }
+}, { root: null, rootMargin: "240px" });
+
+function paintEpg(streamId: string, programs: EpgProgram[]): void {
+  const html = epgHtml(programs);
+  for (const node of document.querySelectorAll<HTMLElement>(`[data-stream-id="${streamId}"] .epg-line`)) {
+    node.innerHTML = html;
+    node.hidden = !html;
+  }
+  if (currentChannel && xtreamStreamId(currentChannel.id) === streamId) {
+    els.playerEpg.innerHTML = html;
+    els.playerEpg.hidden = !html;
+  }
+}
+
+async function ensureEpg(streamId: string): Promise<void> {
+  const config = readXtream();
+  if (!config) return;
+  const cached = epgCache.peek(streamId);
+  if (cached) {
+    paintEpg(streamId, cached);
+    return;
+  }
+  try {
+    const direct = xtreamApiUrl(config, "get_short_epg", { stream_id: streamId, limit: "6" });
+    const relayBase = readRelayBase(localStorage);
+    const programs = await epgCache.load(streamId, () => fetchShortEpg(direct, relayBase ? relayedUrl(relayBase, direct) : null));
+    paintEpg(streamId, programs);
+    if (guideOpen) renderGuide();
+  } catch {
+    // A missing guide should not block the channel list.
+  }
 }
 
 function renderList(filter: string): void {
@@ -686,11 +784,239 @@ function showPlayer(ch: Channel): void {
   currentChannel = ch;
   els.title.textContent = ch.name;
   els.channelName.textContent = ch.name;
+  const streamId = xtreamStreamId(ch.id);
+  const cached = streamId ? epgCache.peek(streamId) : null;
+  els.playerEpg.innerHTML = cached ? epgHtml(cached) : "";
+  els.playerEpg.hidden = !cached;
+  if (streamId) void ensureEpg(streamId);
   els.listView.hidden = true;
   els.playerView.hidden = false;
   els.back.hidden = false;
   startChannel(ch);
   updatePlayUI();
+}
+
+function guideChannels(): Channel[] {
+  const query = els.search.value.trim().toLowerCase();
+  return channels.filter((channel) => {
+    if (!xtreamStreamId(channel.id)) return false;
+    if (guideCategory !== "All" && (channel.group || "General") !== guideCategory) return false;
+    if (query && !(channel.nameKey ?? channel.name.toLowerCase()).includes(query)) return false;
+    return true;
+  });
+}
+
+function timelineStart(now = Date.now()): number {
+  return Math.floor(now / GUIDE_HALF) * GUIDE_HALF - GUIDE_HALF;
+}
+
+function openGuide(): void {
+  guideOpen = true;
+  library = "live";
+  browse = { library: "live" };
+  if (!els.playerView.hidden) showList();
+  guideOpen = true;
+  els.listView.hidden = false;
+  els.channels.hidden = true;
+  els.status.hidden = true;
+  els.guideView.hidden = false;
+  els.title.textContent = "Guide";
+  els.search.placeholder = "Search channels";
+  for (const tab of els.mediaTabs.querySelectorAll<HTMLButtonElement>(".tab")) {
+    tab.classList.toggle("is-on", tab.dataset.library === "guide");
+  }
+  renderGuideSegments();
+  renderGuide();
+  requestAnimationFrame(() => snapGuideToNow());
+  window.clearInterval(guideTimer);
+  guideTimer = window.setInterval(() => {
+    const now = Date.now();
+    const ids = new Set<string>();
+    if (guideOpen) {
+      for (const channel of visibleGuideChannels()) {
+        const streamId = xtreamStreamId(channel.id);
+        if (streamId) ids.add(streamId);
+      }
+    }
+    for (const node of document.querySelectorAll<HTMLElement>(".channel[data-stream-id]")) {
+      const box = node.getBoundingClientRect();
+      if (box.bottom > 0 && box.top < window.innerHeight && node.dataset.streamId) ids.add(node.dataset.streamId);
+    }
+    for (const streamId of ids) {
+      if (epgCache.peek(streamId, now) === null) void ensureEpg(streamId);
+    }
+    if (guideOpen) renderGuide();
+  }, 20000);
+}
+
+function closeGuide(): void {
+  guideOpen = false;
+  els.guideView.hidden = true;
+  els.channels.hidden = false;
+  els.status.hidden = false;
+  closeEpgSheet();
+}
+
+function renderGuideSegments(): void {
+  const groups = ["All"];
+  for (const channel of channels) {
+    const group = channel.group || "General";
+    if (!groups.includes(group)) groups.push(group);
+  }
+  els.guideSegments.replaceChildren();
+  for (const group of groups) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "segment" + (group === guideCategory ? " is-on" : "");
+    button.textContent = group;
+    button.addEventListener("click", () => {
+      guideCategory = group;
+      renderGuideSegments();
+      renderGuide();
+      snapGuideToNow();
+    });
+    els.guideSegments.append(button);
+  }
+}
+
+function visibleGuideChannels(): Channel[] {
+  const rows = guideChannels();
+  const start = Math.max(0, Math.floor(els.guideScroll.scrollTop / GUIDE_ROW) - 2);
+  return rows.slice(start, start + 16);
+}
+
+function renderGuide(): void {
+  const rows = guideChannels();
+  const startMs = timelineStart();
+  const slots = GUIDE_SPAN / GUIDE_HALF;
+  const width = GUIDE_LANE + slots * GUIDE_SLOT;
+  const canvas = els.guideCanvas;
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${42 + rows.length * GUIDE_ROW}px`;
+  const head = document.createElement("div");
+  head.className = "guide-head";
+  const corner = document.createElement("div");
+  corner.className = "guide-time";
+  corner.textContent = "Channels";
+  head.append(corner);
+  for (let i = 0; i < slots; i++) {
+    const cell = document.createElement("div");
+    cell.className = "guide-slot";
+    cell.textContent = formatEpgRange(startMs + i * GUIDE_HALF, startMs + i * GUIDE_HALF, undefined).split(" – ")[0];
+    head.append(cell);
+  }
+  const first = Math.max(0, Math.floor(els.guideScroll.scrollTop / GUIDE_ROW) - 1);
+  const last = Math.min(rows.length, first + 14);
+  const body = document.createElement("div");
+  for (let index = first; index < last; index++) {
+    body.append(guideRow(rows[index], index, startMs, width));
+    const streamId = xtreamStreamId(rows[index].id);
+    if (streamId) void ensureEpg(streamId);
+  }
+  const line = document.createElement("div");
+  line.id = "guide-nowline";
+  line.style.left = `${GUIDE_LANE + ((Date.now() - startMs) / GUIDE_HALF) * GUIDE_SLOT}px`;
+  canvas.replaceChildren(head, body, line);
+}
+
+function guideRow(channel: Channel, index: number, startMs: number, width: number): HTMLDivElement {
+  const row = document.createElement("div");
+  row.className = "guide-row";
+  row.style.position = "absolute";
+  row.style.top = `${42 + index * GUIDE_ROW}px`;
+  row.style.left = "0";
+  row.style.width = `${width}px`;
+  const streamId = xtreamStreamId(channel.id) || "";
+  row.dataset.streamId = streamId;
+  const lane = document.createElement("div");
+  lane.className = "guide-lane";
+  const logo = document.createElement("span");
+  logo.className = "logo";
+  const src = relayLogo(readRelayBase(localStorage), channel.logo);
+  if (src) {
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "";
+    img.onerror = () => img.remove();
+    logo.append(img);
+  }
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = channel.name;
+  lane.append(logo, name);
+  lane.addEventListener("click", () => showPlayer(channel));
+  const programs = document.createElement("div");
+  programs.className = "guide-programs";
+  const cached = streamId ? epgCache.peek(streamId) : null;
+  const now = Date.now();
+  if (!cached) {
+    const waiting = document.createElement("div");
+    waiting.className = "program";
+    waiting.style.left = "8px";
+    waiting.style.width = "180px";
+    waiting.textContent = "Loading…";
+    programs.append(waiting);
+  } else {
+    for (const program of cached) {
+      if (program.end <= startMs || program.start >= startMs + GUIDE_SPAN) continue;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "program" + (program.start <= now && now < program.end ? " is-now" : "");
+      const left = ((Math.max(program.start, startMs) - startMs) / GUIDE_HALF) * GUIDE_SLOT;
+      const right = ((Math.min(program.end, startMs + GUIDE_SPAN) - startMs) / GUIDE_HALF) * GUIDE_SLOT;
+      button.style.left = `${left + 4}px`;
+      button.style.width = `${Math.max(88, right - left - 8)}px`;
+      const title = document.createElement("span");
+      title.textContent = program.title;
+      const when = document.createElement("small");
+      when.textContent = formatEpgRange(program.start, program.end);
+      button.append(title, when);
+      if (program.start <= now && now < program.end) {
+        const bar = document.createElement("div");
+        bar.className = "bar";
+        const fill = document.createElement("span");
+        fill.style.width = `${Math.min(100, ((now - program.start) / (program.end - program.start)) * 100)}%`;
+        bar.append(fill);
+        button.append(bar);
+      }
+      button.addEventListener("click", () => openEpgSheet(channel, program));
+      programs.append(button);
+    }
+  }
+  row.append(lane, programs);
+  return row;
+}
+
+function snapGuideToNow(): void {
+  const startMs = timelineStart();
+  const lineLeft = GUIDE_LANE + ((Date.now() - startMs) / GUIDE_HALF) * GUIDE_SLOT;
+  els.guideScroll.scrollLeft = Math.max(0, lineLeft - GUIDE_LANE - 28);
+}
+
+function openEpgSheet(channel: Channel, program: EpgProgram): void {
+  els.epgKicker.textContent = channel.name;
+  els.epgTitle.textContent = program.title;
+  els.epgTime.textContent = formatEpgRange(program.start, program.end);
+  els.epgDesc.textContent = program.description || "No description.";
+  els.epgWatch.onclick = () => {
+    closeEpgSheet();
+    showPlayer(channel);
+  };
+  els.epgSheet.hidden = false;
+}
+
+function closeEpgSheet(): void {
+  els.epgSheet.hidden = true;
+}
+
+let guideScrollQueued = false;
+function onGuideScroll(): void {
+  if (guideScrollQueued) return;
+  guideScrollQueued = true;
+  requestAnimationFrame(() => {
+    guideScrollQueued = false;
+    if (guideOpen) renderGuide();
+  });
 }
 
 function showList(): void {
@@ -707,6 +1033,14 @@ function showList(): void {
   setWasmUi(false);
   els.playerView.hidden = true;
   els.listView.hidden = false;
+  if (guideOpen) {
+    els.channels.hidden = true;
+    els.status.hidden = true;
+    els.guideView.hidden = false;
+    els.title.textContent = "Guide";
+    updateBack();
+    return;
+  }
   if (library === "live") {
     els.title.textContent = "Tesla IPTV";
     els.search.placeholder = "Search channels";
@@ -732,6 +1066,10 @@ function updateMuteUI(): void {
 
 // --- wiring ---
 els.search.addEventListener("input", () => {
+  if (guideOpen) {
+    renderGuide();
+    return;
+  }
   if (library === "live") renderList(els.search.value);
   else renderBrowser();
 });
@@ -739,8 +1077,18 @@ els.search.addEventListener("input", () => {
 els.mediaTabs.addEventListener("click", (event) => {
   const tab = (event.target as HTMLElement).closest<HTMLButtonElement>(".tab");
   const next = tab?.dataset.library;
-  if (next === "live" || next === "movies" || next === "shows") void selectLibrary(next);
+  if (next === "guide") {
+    openGuide();
+    return;
+  }
+  if (next === "live" || next === "movies" || next === "shows") {
+    closeGuide();
+    void selectLibrary(next);
+  }
 });
+els.guideNow.addEventListener("click", snapGuideToNow);
+els.guideScroll.addEventListener("scroll", onGuideScroll, { passive: true });
+els.epgBackdrop.addEventListener("click", closeEpgSheet);
 
 els.back.addEventListener("click", () => {
   if (!els.playerView.hidden) {
