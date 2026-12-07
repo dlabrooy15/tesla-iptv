@@ -519,7 +519,7 @@ class NativeAacAudio {
   // the next several video frames. Otherwise fixed-clock audio is already stale
   // when demux (especially interleaved TS) finally provides those samples.
   readyForVideo(mediaSeconds: number, aheadSeconds: number): boolean {
-    if (!this.context || !this.configured || !this.decoder) {
+    if (!this.context || !this.configured) {
       return !this.context || this._status.includes("failed") ||
         this._status.includes("unsupported") || this._status.includes("unavailable");
     }
@@ -546,6 +546,7 @@ class NativeAacAudio {
 
   private _status = "audio probe";
   private _muted = false;
+  private wantsPlayback = true;
 
   constructor(muted: boolean) {
     this._muted = muted;
@@ -559,11 +560,6 @@ class NativeAacAudio {
       this._status = "Web Audio unavailable";
       return;
     }
-    if (!this.decoderCtor || !this.encodedChunkCtor) {
-      this._status = "native AudioDecoder unavailable";
-      return;
-    }
-
     try {
       // Construct synchronously while the channel click is still a user gesture.
       const context = new ContextCtor({ latencyHint: "interactive" }) as AudioContext;
@@ -572,6 +568,9 @@ class NativeAacAudio {
       gain.connect(context.destination);
       this.context = context;
       this.gain = gain;
+      context.addEventListener("statechange", () => {
+        if (this.wantsPlayback && context.state === "suspended") void context.resume().catch(() => {});
+      });
       void context.resume().catch(() => {});
       this._status = "native AAC probing";
     } catch (error) {
@@ -595,10 +594,12 @@ class NativeAacAudio {
   }
 
   resume(): void {
+    this.wantsPlayback = true;
     if (this.context) void this.context.resume().catch(() => {});
   }
 
   suspend(): void {
+    this.wantsPlayback = false;
     if (this.context) void this.context.suspend().catch(() => {});
   }
 
@@ -787,6 +788,31 @@ class NativeAacAudio {
       this.stagingPlanes[channel] = next;
     }
     this.stagingCapacity = nextCapacity;
+  }
+
+  enableLibav(codec: string): void {
+    this.configured = true;
+    this._status = `libav ${codec}`;
+  }
+
+  pushPcm(frame: any, timestamp: number): void {
+    const channels = frame.channels || (Array.isArray(frame.data) ? frame.data.length : 1);
+    const planar = Array.isArray(frame.data);
+    const format = frame.format;
+    const scale = format === 1 || format === 6 ? 32768 : format === 2 || format === 7 ? 2147483648 : 1;
+    this.handleOutput({
+      numberOfChannels: channels, numberOfFrames: frame.nb_samples,
+      sampleRate: frame.sample_rate, timestamp: timestamp * 1_000_000,
+      copyTo: (out: Float32Array, options: { planeIndex: number }) => {
+        const source = planar ? frame.data[options.planeIndex] : frame.data;
+        for (let i = 0; i < out.length; i++) {
+          const value = source[planar ? i : i * channels + options.planeIndex];
+          if (format === 0 || format === 5) out[i] = (value - 128) / 128;
+          else if ([1, 2, 3, 4, 6, 7, 8, 9].includes(format)) out[i] = value / scale;
+          else throw new Error(`Unsupported PCM sample format ${format}`);
+        }
+      },
+    });
   }
 
   private handleOutput(audioData: any): void {
@@ -1584,21 +1610,29 @@ export class WasmHlsPlayer {
     const stream = streams[videoIndex];
 
     const audioType = typeof libav.AVMEDIA_TYPE_AUDIO === "number" ? libav.AVMEDIA_TYPE_AUDIO : 1;
-    const audioIndex = streams.findIndex((candidate: any) => Number(candidate.codec_type) === audioType);
+    let audioIndex = -1;
+    let audioCodec = "";
+    for (let i = 0; i < streams.length; i++) {
+      if (Number(streams[i].codec_type) !== audioType) continue;
+      const name = await libav.avcodec_get_name(streams[i].codec_id);
+      if (["ac3", "eac3", "mp2", "mp3", "aac"].includes(name)) {
+        audioIndex = i;
+        audioCodec = name;
+        break;
+      }
+    }
     const audioStream = audioIndex >= 0 ? streams[audioIndex] : null;
-
+    let liveAudioDecoder: { context: any; packet: any; frame: any } | null = null;
     if (this.audio && audioStream) {
       try {
-        const [codecName, audioCodecpar] = await Promise.all([
-          libav.avcodec_get_name(audioStream.codec_id),
-          libav.ff_copyout_codecpar(audioStream.codecpar),
-        ]);
-        await this.audio.prepare(codecName, audioCodecpar, snapshot.container);
+        const [, context, packet, frame] = await libav.ff_init_decoder(audioStream.codec_id, { codecpar: audioStream.codecpar });
+        liveAudioDecoder = { context, packet, frame };
+        this.audio.enableLibav(audioCodec);
       } catch (error) {
-        this.audio.disable(`native audio setup failed: ${error instanceof Error ? error.message : String(error)}`);
+        this.audio.disable(`audio decoder failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     } else if (this.audio) {
-      this.audio.disable("no audio track");
+      this.audio.disable("no supported audio track");
     }
 
     const [, codecContext, packet, frame] = await libav.ff_init_decoder(stream.codec_id, {
@@ -2007,7 +2041,13 @@ export class WasmHlsPlayer {
 
       if (audioStream && audioIndex >= 0 && this.audio) {
         try {
-          await this.audio.pushPackets(packets[audioIndex] || [], audioStream, libav);
+          if (liveAudioDecoder) {
+            const decoded = await libav.ff_decode_multi(liveAudioDecoder.context, liveAudioDecoder.packet, liveAudioDecoder.frame, packets[audioIndex] || [], { fin: false });
+            for (const sample of decoded) {
+              const pts = frameTimestamp(libav, sample);
+              if (pts !== null) this.audio.pushPcm(sample, pts * (sample.time_base_num || audioStream.time_base_num || 1) / (sample.time_base_den || audioStream.time_base_den || 1));
+            }
+          }
         } catch (error) {
           this.audio.disable(`native audio failed: ${error instanceof Error ? error.message : String(error)}`);
         }
