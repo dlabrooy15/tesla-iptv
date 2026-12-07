@@ -658,3 +658,8 @@ button, input { touch-action: manipulation; }
 #epg-desc { margin: 0 0 18px; color: var(--muted); line-height: 1.4; }
 #epg-watch { width: 100%; min-height: 52px; font-size: 18px; border-radius: 14px; }
 #player-epg { display: block; max-width: 100%; }
+
+#decoder-stats { position: absolute; top: 12px; left: 12px; z-index: 3; padding: 8px; background: #000c; color: white; font: 13px monospace; pointer-events: none; }
+#decoder-stats[hidden] { display: none; }
+.decoder-control, #stats-toggle { color: var(--text); font-size: 12px; }
+.decoder-control select, #stats-toggle { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 7px; }

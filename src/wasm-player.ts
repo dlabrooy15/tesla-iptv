@@ -1287,6 +1287,8 @@ export class WasmHlsPlayer {
     this.seekSeconds = seconds;
     this.mediaTime = seconds;
     this.isPaused = false;
+    this.audio?.resume();
+    this.pcm?.resume();
     this.wakeDecode?.();
   }
 
@@ -2073,7 +2075,7 @@ export class WasmHlsPlayer {
         })();
         chunks.set(offset, pending);
         void pending.catch(() => chunks.delete(offset));
-        while (chunks.size > 4) chunks.delete(chunks.keys().next().value!);
+        while (chunks.size > 8) chunks.delete(chunks.keys().next().value!);
       }
       return pending;
     };
@@ -2081,7 +2083,9 @@ export class WasmHlsPlayer {
       if (name !== readerName || signal.aborted) return;
       const offset = Math.floor(pos / chunkSize) * chunkSize;
       const data = await getChunk(offset);
-      if (offset + chunkSize < fileSize) void getChunk(offset + chunkSize).catch(() => {});
+      for (let ahead = 1; ahead <= 3; ahead++) {
+        if (offset + ahead * chunkSize < fileSize) void getChunk(offset + ahead * chunkSize).catch(() => {});
+      }
       const length = Math.max(1, Number(len) || 65536);
       await libav.ff_block_reader_dev_send(name, pos, data.subarray(pos - offset, pos - offset + length));
     };
@@ -2166,10 +2170,15 @@ export class WasmHlsPlayer {
     let webFailed = false;
     let decoderEpoch = 0;
     let webConfig: VideoDecoderConfig | null = null;
+    const enqueue = (item: { frame: any; mediaSeconds: number | null; web?: boolean }) => {
+      const index = queue.findIndex(other => item.mediaSeconds !== null && (other.mediaSeconds === null || item.mediaSeconds < other.mediaSeconds));
+      if (index < 0) queue.push(item); else queue.splice(index, 0, item);
+    };
     const clearQueue = () => { for (const item of queue) if (item.web) item.frame.close(); queue.length = 0; };
     const codecpar = await libav.ff_copyout_codecpar(stream.codecpar);
     const extra = codecpar.extradata as Uint8Array | undefined;
-    if (videoCodec === "h264" && typeof VideoDecoder !== "undefined" && extra && extra.length >= 4 && extra[0] === 1) {
+    const decoderPreference = localStorage.getItem("tesla-iptv.decoder") || "auto";
+    if (decoderPreference !== "software" && videoCodec === "h264" && typeof VideoDecoder !== "undefined" && extra && extra.length >= 4 && extra[0] === 1) {
       const codec = `avc1.${Array.from(extra.slice(1, 4), (n: number) => n.toString(16).padStart(2, "0")).join("")}`;
       let config: VideoDecoderConfig = { codec, description: extra, hardwareAcceleration: "prefer-hardware" };
       try {
@@ -2178,12 +2187,16 @@ export class WasmHlsPlayer {
           const epoch = decoderEpoch;
           webDecoder = new VideoDecoder({ output: frame => {
             if (generation !== this.generation || epoch !== decoderEpoch) { frame.close(); return; }
-            queue.push({ frame, mediaSeconds: frame.timestamp / 1e6, web: true });
+            enqueue({ frame, mediaSeconds: frame.timestamp / 1e6, web: true });
           }, error: () => { webFailed = true; } });
           webDecoder.configure(config);
           webConfig = config;
         }
       } catch { webDecoder?.close(); webDecoder = null; }
+    }
+    if (decoderPreference === "hardware" && !webDecoder) {
+      this.stop();
+      throw new Error("WebCodecs decoder unavailable; choose Auto or Software");
     }
     const decoderName = () => webDecoder ? "WebCodecs" : "libav";
     let anchorMedia: number | null = null;
@@ -2194,6 +2207,8 @@ export class WasmHlsPlayer {
     let displayed = 0;
     let dropped = 0;
     let statsStart = performance.now();
+    let avOffset: number | null = null;
+    let pausedAt: number | null = null;
 
     const applySeek = async (): Promise<void> => {
       if (this.seekSeconds === null) return;
@@ -2217,9 +2232,15 @@ export class WasmHlsPlayer {
 
     const present = (now: number) => {
       if (generation !== this.generation) return;
+      if (this.isPaused) pausedAt ??= now;
+      else if (pausedAt !== null) { anchorWall += now - pausedAt; pausedAt = null; }
+      const dueFor = (media: number | null): number => {
+        if (media === null || anchorMedia === null) return now;
+        return this.pcm?.targetWallMs(media) ?? this.audio?.targetWallMs(media) ?? anchorWall + (media - anchorMedia) * 1000;
+      };
       if (!this.isPaused && queue.length) {
         while (queue.length > 1 && anchorMedia !== null && queue[1].mediaSeconds !== null &&
-          anchorWall + (queue[1].mediaSeconds! - anchorMedia) * 1000 < now - 40) {
+          dueFor(queue[1].mediaSeconds) < now - 40) {
           const discarded = queue.shift();
           if (discarded?.web) discarded.frame.close();
           dropped++;
@@ -2228,14 +2249,16 @@ export class WasmHlsPlayer {
         const media = head.mediaSeconds;
         if (anchorMedia === null || media === null) {
           anchorMedia = media ?? 0;
-          anchorWall = now;
+          anchorWall = now + 100;
+          if (!this.pcm && audioCodec === "aac") this.audio?.setMasterClock(anchorMedia, anchorWall);
         }
-        const due = anchorWall + ((media ?? anchorMedia) - anchorMedia) * 1000;
+        const due = dueFor(media);
         if (now + 12 >= due) {
           queue.shift();
           if (head.web) { try { this.renderer?.renderVideoFrame(head.frame); } finally { head.frame.close(); } }
           else this.renderer?.render(head.frame);
           displayed++;
+          avOffset = (this.pcm?.targetWallMs(media ?? 0) ?? this.audio?.targetWallMs(media ?? 0)) != null ? now - due : null;
           if (media !== null) this.mediaTime = media;
           if (!presented) {
             presented = true;
@@ -2245,7 +2268,7 @@ export class WasmHlsPlayer {
       }
       if (now - lastProgressAt > 250) {
         lastProgressAt = now;
-        emitStatus({ message: `${codecLabel} · ${decoderName()} · ${(displayed / Math.max(0.001, (now - statsStart) / 1000)).toFixed(1)} fps · ${dropped} dropped`, frames: displayed, displayFps: displayed / Math.max(0.001, (now - statsStart) / 1000), droppedFrames: dropped });
+        emitStatus({ message: `${codecLabel} · ${decoderName()} · ${(displayed / Math.max(0.001, (now - statsStart) / 1000)).toFixed(1)} fps · ${dropped} dropped`, frames: displayed, displayFps: displayed / Math.max(0.001, (now - statsStart) / 1000), droppedFrames: dropped, decoder: decoderName(), avOffsetMs: avOffset, queueDepth: queue.length, decodeQueue: webDecoder?.decodeQueueSize || 0 });
         window.dispatchEvent(new CustomEvent("wasm:progress", {
           detail: { current: this.mediaTime, duration: this.mediaDuration },
         }));
@@ -2256,6 +2279,10 @@ export class WasmHlsPlayer {
 
     while (generation === this.generation && !signal.aborted) {
       if (webFailed) {
+        if (decoderPreference === "hardware") {
+          this.stop();
+          throw new Error("WebCodecs decoder failed; choose Auto or Software");
+        }
         decoderEpoch++;
         if (webDecoder && webDecoder.state !== "closed") webDecoder.close();
         webDecoder = null;
@@ -2275,7 +2302,7 @@ export class WasmHlsPlayer {
         }
         continue;
       }
-      if (queue.length + (webDecoder?.decodeQueueSize || 0) >= 8) {
+      if (queue.length + (webDecoder?.decodeQueueSize || 0) >= 48) {
         await sleep(20, signal);
         continue;
       }
@@ -2291,7 +2318,11 @@ export class WasmHlsPlayer {
             audioPackets,
             {},
           );
-          for (const sample of samples) this.pcm.push(sample);
+          for (const sample of samples) {
+            const pts = frameTimestamp(libav, sample);
+            const media = pts === null ? null : pts * (audioStream.time_base_num || 1) / (audioStream.time_base_den || 1);
+            this.pcm.push(sample, media);
+          }
         } catch (error) {
           this.pcm.stop();
           this.pcm = null;
@@ -2310,6 +2341,8 @@ export class WasmHlsPlayer {
         if (webDecoder) {
           try {
             for (const pkt of videoPackets) {
+              while (webDecoder && webDecoder.decodeQueueSize >= 16 && generation === this.generation && !signal.aborted) await sleep(5, signal);
+              if (!webDecoder || generation !== this.generation || signal.aborted) break;
               const timestamp = packetTimestampUs(libav, pkt, stream);
               if (timestamp === null) continue;
               webDecoder.decode(new EncodedVideoChunk({ type: (pkt.flags & 1) ? "key" : "delta", timestamp, data: pkt.data }));
@@ -2319,7 +2352,7 @@ export class WasmHlsPlayer {
           const frames = await libav.ff_decode_multi(codecContext, packet, frame, videoPackets, { copyoutFrame: "video" });
           for (const decoded of frames) {
             const pts = frameTimestamp(libav, decoded);
-            queue.push({ frame: decoded, mediaSeconds: pts !== null && tbDen ? pts * tbNum / tbDen : null });
+            enqueue({ frame: decoded, mediaSeconds: pts !== null && tbDen ? pts * tbNum / tbDen : null });
           }
         }
       }
@@ -2342,6 +2375,8 @@ class PcmOutput {
   private gain: GainNode | null = null;
   private nextTime = 0;
   private sources: AudioBufferSourceNode[] = [];
+  private anchorMedia: number | null = null;
+  private anchorContext = 0;
 
   constructor(muted: boolean) {
     const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -2367,6 +2402,7 @@ class PcmOutput {
       try { source.stop(); } catch { /* already ended */ }
     }
     this.sources = [];
+    this.anchorMedia = null;
     if (this.context) this.nextTime = this.context.currentTime;
   }
 
@@ -2377,7 +2413,18 @@ class PcmOutput {
     this.gain = null;
   }
 
-  push(frame: { format?: number; data?: any; nb_samples?: number; channels?: number; sample_rate?: number }): void {
+  targetWallMs(media: number): number | null {
+    const context = this.context;
+    if (!context || context.state !== "running" || this.anchorMedia === null) return null;
+    const now = performance.now();
+    const timestamp = context.getOutputTimestamp?.();
+    const speaker = timestamp && (timestamp.contextTime ?? 0) > 0 && (timestamp.performanceTime ?? 0) > 0
+      ? timestamp.contextTime! + (now - timestamp.performanceTime!) / 1000
+      : context.currentTime - Math.max(0, Math.min(0.5, (context.baseLatency || 0) + (context.outputLatency || 0)));
+    return now + (this.anchorContext + media - this.anchorMedia - speaker) * 1000;
+  }
+
+  push(frame: { format?: number; data?: any; nb_samples?: number; channels?: number; sample_rate?: number }, media: number | null): void {
     if (!this.context || !this.gain || !frame?.nb_samples || !frame.data) return;
     const samples = frame.nb_samples;
     const planar = Array.isArray(frame.data);
@@ -2406,10 +2453,17 @@ class PcmOutput {
     node.buffer = buffer;
     node.connect(this.gain);
     const start = Math.max(this.context.currentTime + 0.05, this.nextTime);
+    if (this.anchorMedia === null && media !== null && Number.isFinite(media)) {
+      this.anchorMedia = media;
+      this.anchorContext = start;
+    }
     node.start(start);
     this.nextTime = start + samples / rate;
     this.sources.push(node);
-    if (this.sources.length > 32) this.sources.splice(0, this.sources.length - 32);
+    node.onended = () => {
+      const index = this.sources.indexOf(node);
+      if (index >= 0) this.sources.splice(index, 1);
+    };
   }
 }
 

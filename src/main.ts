@@ -126,6 +126,7 @@ let onPlaybackFailure: (message: string) => void = (message) => {
   setStatus(`Playback error: ${message}`);
 };
 let wasmActive = false;
+let currentMovieUrl: string | null = null;
 let currentChannel: Channel | null = null;
 let channels: Channel[] = [];
 type Library = "live" | "movies" | "shows";
@@ -751,6 +752,7 @@ function playFile(title: CatalogTitle, progressId: string): void {
   playingFile = { id: progressId };
   const resume = readProgress(localStorage, progressId);
   const url = relayedUrl(base, title.url);
+  currentMovieUrl = url;
   const nativeFile = browserNativeExtension(title.extension);
   const wasmPreferred = localStorage.getItem(LS_WASM) === "1";
   const useWasm = wasmPreferred || !nativeFile;
@@ -1214,8 +1216,33 @@ els.seek.addEventListener("change", () => {
   savePlayingProgress();
 });
 
+const decoderChoice = $<HTMLSelectElement>("#decoder-choice");
+const decoderStats = $<HTMLElement>("#decoder-stats");
+const statsToggle = $<HTMLButtonElement>("#stats-toggle");
+decoderChoice.value = localStorage.getItem("tesla-iptv.decoder") || "auto";
+decoderChoice.addEventListener("change", () => {
+  localStorage.setItem("tesla-iptv.decoder", decoderChoice.value);
+  if (wasmActive && playingFile && currentMovieUrl) {
+    const position = wasmPlayer.currentTime;
+    void wasmPlayer.loadMp4(currentMovieUrl, position).catch(error => {
+      els.channelSub.textContent = `WASM error · ${error instanceof Error ? error.message : String(error)}`;
+    });
+  }
+});
+function updateStatsVisibility(): void {
+  const enabled = localStorage.getItem("tesla-iptv.stats") === "1";
+  decoderStats.hidden = !enabled;
+  statsToggle.setAttribute("aria-pressed", String(enabled));
+}
+statsToggle.addEventListener("click", () => {
+  localStorage.setItem("tesla-iptv.stats", decoderStats.hidden ? "1" : "0");
+  updateStatsVisibility();
+});
+updateStatsVisibility();
+
 window.addEventListener("wasm:status", (e) => {
-  const detail = (e as CustomEvent).detail as { message?: string; frames?: number } | undefined;
+  const detail = (e as CustomEvent).detail as { message?: string; frames?: number; decoder?: string; displayFps?: number; droppedFrames?: number; avOffsetMs?: number | null; queueDepth?: number } | undefined;
+  if (detail?.decoder) decoderStats.textContent = `${detail.decoder} · ${(detail.displayFps ?? 0).toFixed(1)} fps · ${detail.droppedFrames ?? 0} dropped · A/V ${detail.avOffsetMs == null ? "—" : `${detail.avOffsetMs.toFixed(0)} ms`} · queue ${detail.queueDepth ?? 0}`;
   if (detail && typeof detail.frames === "number" && detail.frames > 0) markMedia();
   if (!wasmActive) return;
   if (detail?.message) els.channelSub.textContent = detail.message;
