@@ -1,4 +1,15 @@
-import { fetchM3U, groupByGroup, type Channel } from "./iptv";
+import {
+  base64urlDecode,
+  base64urlEncode,
+  decodeXtreamToken,
+  encodeXtreamToken,
+  fetchM3U,
+  fetchXtreamLive,
+  groupByGroup,
+  parseXtreamConfig,
+  type Channel,
+  type XtreamConfig,
+} from "./iptv";
 import { Player } from "./player";
 import { WasmHlsPlayer } from "./wasm-player";
 
@@ -30,6 +41,12 @@ const els = {
   stage: $<HTMLElement>("#stage"),
   sheet: $<HTMLElement>("#sheet"),
   m3uUrl: $<HTMLInputElement>("#m3u-url"),
+  xtreamServer: $<HTMLInputElement>("#xtream-server"),
+  xtreamUser: $<HTMLInputElement>("#xtream-user"),
+  xtreamPass: $<HTMLInputElement>("#xtream-pass"),
+  genXtream: $<HTMLButtonElement>("#gen-xtream"),
+  xtreamLoad: $<HTMLButtonElement>("#xtream-load"),
+  sheetError: $<HTMLElement>("#sheet-error"),
   sheetApply: $<HTMLButtonElement>("#sheet-apply"),
   sheetCancel: $<HTMLButtonElement>("#sheet-cancel"),
   settings: $<HTMLButtonElement>("#settings"),
@@ -40,9 +57,14 @@ const els = {
 };
 
 const LS_M3U = "tesla-iptv.m3u-url";
+const LS_XTREAM = "tesla-iptv.xtream";
+const LS_SOURCE = "tesla-iptv.source";
 const LS_MODE = "tesla-iptv.render-mode";
 const LS_WASM = "tesla-iptv.wasm-beta";
 const DEFAULT_M3U = `${import.meta.env.BASE_URL}channels.m3u`;
+const LARGE_LIST = 400;
+const GROUP_PAGE = 200;
+const SEARCH_CAP = 250;
 
 const player = new Player(els.video, els.canvas);
 const wasmPlayer = new WasmHlsPlayer(els.wasmCanvas);
@@ -50,23 +72,47 @@ let wasmActive = false;
 let currentChannel: Channel | null = null;
 let channels: Channel[] = [];
 const collapsedGroups = new Set<string>();
+const groupPage = new Map<string, number>();
 
 function setStatus(msg: string): void {
   els.status.textContent = msg;
 }
 
+function resetGroupsFor(list: Channel[]): void {
+  collapsedGroups.clear();
+  groupPage.clear();
+  if (list.length <= LARGE_LIST) return;
+  for (const ch of list) collapsedGroups.add(ch.group || "General");
+}
+
+function showChannels(list: Channel[], note: string): void {
+  channels = list;
+  resetGroupsFor(list);
+  renderList(els.search.value);
+  setStatus(`${list.length} channels loaded.${note ? " " + note : ""}`);
+}
+
 function loadChannels(url: string, note = ""): void {
   setStatus("Loading playlist…");
   fetchM3U(url)
-    .then((list) => {
-      channels = list;
-      renderList(els.search.value);
-      setStatus(`${list.length} channels loaded.${note ? " " + note : ""}`);
-    })
+    .then((list) => showChannels(list, note))
     .catch((err) => {
       channels = [];
+      resetGroupsFor([]);
       renderList("");
       setStatus(`Could not load playlist: ${err instanceof Error ? err.message : String(err)}`);
+    });
+}
+
+function loadXtream(config: XtreamConfig, note = ""): void {
+  setStatus("Loading Xtream live channels…");
+  fetchXtreamLive(config)
+    .then((list) => showChannels(list, note))
+    .catch((err) => {
+      channels = [];
+      resetGroupsFor([]);
+      renderList("");
+      setStatus(`Could not load Xtream: ${err instanceof Error ? err.message : String(err)}`);
     });
 }
 
@@ -100,14 +146,21 @@ function channelItem(ch: Channel): HTMLLIElement {
 function renderList(filter: string): void {
   const q = filter.trim().toLowerCase();
   const frag = document.createDocumentFragment();
-  let shown = 0;
+  let matched = 0;
+  let rendered = 0;
+  const large = channels.length > LARGE_LIST;
 
   for (const [group, list] of groupByGroup(channels)) {
-    const visible = q ? list.filter((c) => c.name.toLowerCase().includes(q)) : list;
+    const visible: Channel[] = [];
+    for (const ch of list) {
+      if (!q || (ch.nameKey ?? ch.name.toLowerCase()).includes(q)) visible.push(ch);
+    }
     if (!visible.length) continue;
-    shown += visible.length;
+    matched += visible.length;
+    // Keep counting so the badge can say "250 of N", but stop building DOM.
+    if (q && rendered >= SEARCH_CAP) continue;
 
-    // Searching shows every match; otherwise honour the collapse state.
+    // Searching shows matches (capped); otherwise honour the collapse state.
     const open = q ? true : !collapsedGroups.has(group);
 
     const header = document.createElement("li");
@@ -129,13 +182,37 @@ function renderList(filter: string): void {
     });
     frag.append(header);
 
-    if (open) {
-      for (const ch of visible) frag.append(channelItem(ch));
+    if (!open) continue;
+
+    const page = groupPage.get(group) ?? GROUP_PAGE;
+    const rowLimit = q ? visible.length : large ? page : visible.length;
+    const rows = rowLimit >= visible.length ? visible : visible.slice(0, rowLimit);
+    for (const ch of rows) {
+      if (q && rendered >= SEARCH_CAP) break;
+      frag.append(channelItem(ch));
+      rendered++;
+    }
+    if (!q && rows.length < visible.length) {
+      const more = document.createElement("li");
+      more.className = "more";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn";
+      const left = visible.length - rows.length;
+      btn.textContent = `Show more (${left} left)`;
+      btn.addEventListener("click", () => {
+        groupPage.set(group, (groupPage.get(group) ?? GROUP_PAGE) + GROUP_PAGE);
+        renderList(els.search.value);
+      });
+      more.append(btn);
+      frag.append(more);
     }
   }
 
   els.channels.replaceChildren(frag);
-  els.count.textContent = shown ? `${shown} ch` : "";
+  if (!matched) els.count.textContent = "";
+  else if (q && rendered < matched) els.count.textContent = `${rendered} of ${matched}`;
+  else els.count.textContent = `${matched} ch`;
 }
 
 function channelSubLabel(ch: Channel): string {
@@ -284,8 +361,28 @@ window.addEventListener("wasm:status", (e) => {
 });
 
 // --- settings sheet ---
+function setSheetError(msg: string): void {
+  els.sheetError.hidden = !msg;
+  els.sheetError.textContent = msg;
+}
+
+function readXtream(): XtreamConfig | null {
+  const raw = localStorage.getItem(LS_XTREAM);
+  if (!raw) return null;
+  try {
+    return parseXtreamConfig(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
 function openSheet(): void {
   els.m3uUrl.value = localStorage.getItem(LS_M3U) ?? "";
+  const saved = readXtream();
+  els.xtreamServer.value = saved?.server ?? "";
+  els.xtreamUser.value = saved?.username ?? "";
+  els.xtreamPass.value = saved?.password ?? "";
+  setSheetError("");
   els.sheet.hidden = false;
   els.m3uUrl.focus();
 }
@@ -305,30 +402,63 @@ els.m3uUrl.addEventListener("keydown", (e) => {
 els.sheetApply.addEventListener("click", () => {
   const url = els.m3uUrl.value.trim();
   if (!url) {
-    closeSheet();
+    setSheetError("Paste a playlist URL to load it.");
     return;
   }
   localStorage.setItem(LS_M3U, url);
+  localStorage.setItem(LS_SOURCE, "m3u");
+  setSheetError("");
   closeSheet();
   loadChannels(url);
+});
+
+function xtreamFromForm(): XtreamConfig | null {
+  const server = els.xtreamServer.value.trim();
+  const username = els.xtreamUser.value.trim();
+  const password = els.xtreamPass.value;
+  if (!server || !username || !password) {
+    setSheetError("Enter the Xtream server, username, and password.");
+    return null;
+  }
+  const config = parseXtreamConfig({ server, username, password });
+  if (!config) {
+    setSheetError("Server must be an http(s) host, like http://example.com:8080.");
+    return null;
+  }
+  setSheetError("");
+  return config;
+}
+
+els.genXtream.addEventListener("click", () => {
+  const config = xtreamFromForm();
+  if (!config) {
+    els.setupResult.hidden = true;
+    return;
+  }
+  els.setupLink.value = `${location.origin}${import.meta.env.BASE_URL}#xtream=${encodeXtreamToken(config)}`;
+  els.setupResult.hidden = false;
+});
+
+els.xtreamLoad.addEventListener("click", () => {
+  const config = xtreamFromForm();
+  if (!config) return;
+  localStorage.setItem(LS_XTREAM, JSON.stringify(config));
+  localStorage.setItem(LS_SOURCE, "xtream");
+  closeSheet();
+  loadXtream(config);
+});
+
+els.xtreamPass.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    els.xtreamLoad.click();
+  }
 });
 els.sheet.addEventListener("click", (e) => {
   if (e.target === els.sheet) closeSheet();
 });
 
 // --- wiring: one-time setup link ---
-function base64urlEncode(s: string): string {
-  return btoa(encodeURIComponent(s)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function base64urlDecode(s: string): string | null {
-  try {
-    return decodeURIComponent(atob(s.replace(/-/g, "+").replace(/_/g, "/")));
-  } catch {
-    return null;
-  }
-}
-
 /** Consume a #setup=<b64url(m3u-url)> hash: wire the playlist into localStorage. */
 function applySetupHash(): boolean {
   const m = location.hash.match(/^#setup=(.+)$/);
@@ -336,6 +466,19 @@ function applySetupHash(): boolean {
   const url = base64urlDecode(m[1]);
   if (!url || !/^https?:\/\//i.test(url)) return false;
   localStorage.setItem(LS_M3U, url);
+  localStorage.setItem(LS_SOURCE, "m3u");
+  history.replaceState(null, "", location.pathname + location.search);
+  return true;
+}
+
+/** Consume #xtream=<b64url(encodeURIComponent(JSON))> and store the panel config. */
+function applyXtreamHash(): boolean {
+  const m = location.hash.match(/^#xtream=(.+)$/);
+  if (!m) return false;
+  const config = decodeXtreamToken(m[1]);
+  if (!config) return false;
+  localStorage.setItem(LS_XTREAM, JSON.stringify(config));
+  localStorage.setItem(LS_SOURCE, "xtream");
   history.replaceState(null, "", location.pathname + location.search);
   return true;
 }
@@ -356,7 +499,26 @@ els.copySetup.addEventListener("click", () => {
   });
 });
 
+// Opening a wiring link while the app is already loaded only changes the hash.
+window.addEventListener("hashchange", () => {
+  if (location.hash.startsWith("#xtream=") && applyXtreamHash()) {
+    const config = readXtream();
+    if (config) loadXtream(config, "(wired from Xtream link)");
+  } else if (location.hash.startsWith("#setup=") && applySetupHash()) {
+    loadChannels(localStorage.getItem(LS_M3U) ?? DEFAULT_M3U, "(wired from setup link)");
+  }
+});
+
 // --- init ---
-const wired = applySetupHash();
-const initialUrl = localStorage.getItem(LS_M3U) ?? DEFAULT_M3U;
-loadChannels(initialUrl, wired ? "(wired from setup link)" : "");
+const xtreamWired = applyXtreamHash();
+const m3uWired = !xtreamWired && applySetupHash();
+const storedSource = localStorage.getItem(LS_SOURCE);
+const useXtream = xtreamWired || (!m3uWired && (storedSource === "xtream" || (storedSource !== "m3u" && !!readXtream())));
+if (useXtream) {
+  const config = readXtream();
+  if (config) loadXtream(config, xtreamWired ? "(wired from Xtream link)" : "");
+  else loadChannels(localStorage.getItem(LS_M3U) ?? DEFAULT_M3U, "");
+} else {
+  const initialUrl = localStorage.getItem(LS_M3U) ?? DEFAULT_M3U;
+  loadChannels(initialUrl, m3uWired ? "(wired from setup link)" : "");
+}

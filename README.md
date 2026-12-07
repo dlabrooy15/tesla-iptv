@@ -9,14 +9,17 @@ car is driving.
 
 **One-time wiring (no typing in the car):**
 
-1. On your **phone**, open **https://keylimesoda.github.io/tesla-iptv/** and
+1. On your **phone**, open **https://dlabrooy15.github.io/tesla-iptv/** and
    tap the gear ⚙.
-2. Paste your **M3U/M3U8 playlist URL** → **Generate wiring link** → **Copy**.
-   - Xtream Codes accounts use the live playlist URL:
-     `http://<host>/get.php?username=<u>&password=<p>&type=m3u_plus`
+2. Either paste an **M3U/M3U8 playlist URL** → **Generate M3U link**, or for an
+   Xtream Codes panel fill **server / username / password** → **Generate Xtream link**.
+   Do not paste a full `get.php?...&type=m3u_plus` file: those dumps include VOD
+   and can be hundreds of MB, which hangs the browser. The Xtream form loads
+   **live channels only**.
 3. In the car's browser, open that wiring link **once** (you can add it to
-   the browser's home shortcuts). The playlist is saved to the car's browser
-   storage — every later launch loads it directly.
+   the browser's home shortcuts). The playlist or panel login is saved to the
+   car's browser storage — every later launch of the plain site URL loads it
+   directly.
 
 **In the car day-to-day:** open the app, tap a channel to play.
 **"Canvas in-motion"** is on by default — that's the driving mode. Volume via
@@ -42,6 +45,44 @@ This app exploits the fact that the suppression does **not** apply to
   suppressed while driving.
 
 Toggle off "Canvas in-motion" for normal rendering (parked use).
+
+## Xtream Codes
+
+Xtream panels expose live TV as JSON, which is much smaller than the full M3U.
+When an Xtream config is stored, the app loads:
+
+- `{server}/player_api.php?username=USER&password=PASS&action=get_live_categories`
+- `{server}/player_api.php?username=USER&password=PASS&action=get_live_streams`
+
+Each channel is played as HLS, not raw MPEG-TS:
+
+`{server}/live/USER/PASS/{stream_id}.m3u8`
+
+The group is the category name and the logo is `stream_icon`. VOD and series
+are not requested. A large live list (tens of thousands of channels) stays
+grouped and collapsed, and search only draws the first matches.
+
+### Wiring link
+
+M3U links are unchanged: `#setup=<token>`, where `token` is
+`base64url(encodeURIComponent(playlistUrl))`.
+
+Xtream links use `#xtream=<token>` with the same encoding over a JSON object:
+
+```js
+const token = btoa(encodeURIComponent(JSON.stringify({
+  server: "http://example.com:8080", // panel origin, no get.php and no trailing slash
+  username: "USER",
+  password: "PASS",
+}))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+const link = "https://dlabrooy15.github.io/tesla-iptv/#xtream=" + token;
+```
+
+`server` may also be typed as `example.com:8080` or a `get.php` URL; the app
+keeps only the `http(s)` origin and path. Open the link once. After that,
+https://dlabrooy15.github.io/tesla-iptv/ reloads live channels from the panel.
+The settings gear on the phone can generate this link for you.
 
 ## Default channel list
 
@@ -117,9 +158,17 @@ pointer/hover flip).
 npm install
 npm run dev      # dev server at http://localhost:5173/tesla-iptv/
 npm run build    # production build into dist/ (base=/tesla-iptv/)
+node --experimental-strip-types --test scripts/iptv.test.ts
 ```
 
 Stack: Vite + TypeScript + hls.js. No framework.
+
+The experimental WASM decoder loads `libav-h264/libav-6.10.9.0-h264-poc.js`
+from the site root. Those files (and the matching `.wasm.js`, `.wasm.wasm`,
+and sample mp4) live in `public/libav-h264/` and are copied into `dist/` by
+Vite. They are the upstream H.264 build (~3 MB); `npm run build` does not
+compile libav, and a `dist/`-only Pages publish omitted them when they existed
+only as a post-build copy onto `gh-pages`.
 
 ### Re-deploy to GitHub Pages
 

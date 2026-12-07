@@ -13,6 +13,8 @@ function loadLibAV(): Promise<void> {
   if (window.LibAV?.LibAV) return Promise.resolve();
   if (libavLoader) return libavLoader;
 
+  // Vendored in public/libav-h264/ so Vite copies it into dist/. The Actions
+  // workflow used to compile these and copy them only onto gh-pages.
   const base = `${location.origin}${import.meta.env.BASE_URL}libav-h264`;
   window.LibAV = { base };
   libavLoader = new Promise<void>((resolve, reject) => {

@@ -288,6 +288,8 @@ html, body {
 #sheet-card {
   width: 100%;
   max-width: 720px;
+  max-height: 92dvh;
+  overflow: auto;
   background: var(--panel);
   border: 1px solid var(--border);
   border-bottom: none;
@@ -295,20 +297,26 @@ html, body {
   padding: 22px 22px calc(22px + env(safe-area-inset-bottom));
 }
 #sheet-card h2 { margin: 0 0 14px; font-size: 20px; }
+#sheet-card h3 { margin: 18px 0 8px; font-size: 16px; }
 #sheet-card label { display: block; font-size: 14px; color: var(--muted); margin-bottom: 8px; }
-#m3u-url {
+.sheet-input {
   width: 100%;
   font-size: 16px;
   padding: 14px 16px;
+  margin-bottom: 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--panel-2);
   color: var(--text);
   outline: none;
 }
-#m3u-url:focus { border-color: var(--accent); }
-#sheet-hint { font-size: 13px; line-height: 1.5; margin: 12px 0 0; }
-#sheet-hint code { color: var(--text); }
+.sheet-input:focus { border-color: var(--accent); }
+#sheet-hint, .sheet-note { font-size: 13px; line-height: 1.5; margin: 0 0 12px; }
+#sheet-hint code, .sheet-note code { color: var(--text); }
+#sheet-error { color: var(--accent); font-size: 13px; margin: 8px 0 0; }
+#sheet-error[hidden] { display: none; }
+.more { padding: 4px 12px 12px; }
+.more .btn { width: 100%; }
 
 #sheet-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 .btn {
@@ -326,7 +334,7 @@ html, body {
 /* ---------- wiring / setup ---------- */
 button, input { touch-action: manipulation; }
 
-#setup-row { margin-top: 14px; }
+#setup-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 
 #setup-result { display: flex; gap: 8px; margin-top: 8px; }
 #setup-result[hidden] { display: none; }

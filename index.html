@@ -76,24 +76,42 @@
     <div id="sheet-card">
       <h2>Settings</h2>
       <label for="m3u-url">Playlist (M3U / M3U8 URL)</label>
-      <input id="m3u-url" type="url" placeholder="https://example.com/playlist.m3u" autocomplete="off" />
+      <input id="m3u-url" class="sheet-input" type="url" placeholder="https://example.com/playlist.m3u" autocomplete="off" spellcheck="false" />
       <p id="sheet-hint" class="muted">
-        Paste your IPTV M3U/M3U8 URL. Non-DRM HLS streams play. Xtream Codes: use the
-        <code>get.php</code> live playlist URL. DRM-locked services (Netflix, most premium
-        league feeds) will not play.
+        Paste an M3U/M3U8 URL. Non-DRM HLS streams play. DRM-locked services (Netflix, most
+        premium league feeds) will not play. A full Xtream <code>get.php</code> file is often
+        hundreds of MB — use the live API below instead.
       </p>
-
       <div id="setup-row">
-        <button id="gen-setup" class="btn">Generate wiring link</button>
+        <button id="gen-setup" class="btn">Generate M3U link</button>
       </div>
+
+      <h3>Xtream Codes (live only)</h3>
+      <p class="muted sheet-note">
+        Loads categories and live streams from <code>player_api.php</code> and plays each
+        channel as <code>/live/USER/PASS/ID.m3u8</code>. VOD and series are skipped.
+      </p>
+      <label for="xtream-server">Server</label>
+      <input id="xtream-server" class="sheet-input" type="url" placeholder="http://example.com:8080" autocomplete="off" spellcheck="false" />
+      <label for="xtream-user">Username</label>
+      <input id="xtream-user" class="sheet-input" type="text" autocomplete="off" spellcheck="false" />
+      <label for="xtream-pass">Password</label>
+      <input id="xtream-pass" class="sheet-input" type="password" autocomplete="off" spellcheck="false" />
+      <div id="setup-row">
+        <button id="gen-xtream" class="btn">Generate Xtream link</button>
+        <button id="xtream-load" class="btn primary">Load live channels</button>
+      </div>
+
       <div id="setup-result" hidden>
         <input id="setup-link" type="text" readonly autocomplete="off" />
         <button id="copy-setup" class="btn primary">Copy</button>
       </div>
       <p id="setup-hint" class="muted">
         Wire the car without typing: generate a link here (on your phone), open it once in the
-        car's browser — the playlist gets saved.
+        car's browser. The playlist or Xtream login is saved, and later visits to this site
+        reload it.
       </p>
+      <p id="sheet-error" class="muted" hidden></p>
       <div id="sheet-actions">
         <button id="sheet-cancel" class="btn">Cancel</button>
         <button id="sheet-apply" class="btn primary">Load playlist</button>
