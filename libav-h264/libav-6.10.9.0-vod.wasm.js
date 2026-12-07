@@ -1,5 +1,5 @@
 /*!
- * libav.js v6.10.9.0-4-gc05a676
+ * libav.js 
  *
  * This software is compiled from several sources, the licenses for which are
  * included herein.
