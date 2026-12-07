@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0a0a0a" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <title>Tesla IPTV</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <script type="module" crossorigin src="/tesla-iptv/dev/assets/index-DazIxxva.js"></script>
+  <link rel="stylesheet" crossorigin href="/tesla-iptv/dev/assets/index-ByKQRMz2.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <button id="back" class="icon-btn" aria-label="Back" hidden>
+        <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M15 18l-6-6 6-6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <h1 id="title">Tesla IPTV</h1>
+      <button id="settings" class="icon-btn" aria-label="Settings">
+        <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M12 2.5v3M12 18.5v3M21.5 12h-3M5.5 12h-3M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1M18.7 18.7l-2.1-2.1M7.4 7.4L5.3 5.3" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+      </button>
+    </header>
+
+    <main id="main">
+      <!-- Channel list view -->
+      <section id="list-view">
+        <div id="media-tabs" hidden>
+          <button type="button" class="tab is-on" data-library="live">Live TV</button>
+          <button type="button" class="tab" data-library="guide">Guide</button>
+          <button type="button" class="tab" data-library="movies">Movies</button>
+          <button type="button" class="tab" data-library="shows">TV Shows</button>
+        </div>
+        <div id="list-head">
+          <input id="search" type="search" placeholder="Search channels" autocomplete="off" />
+          <span id="count" class="muted"></span>
+        </div>
+        <select id="season-picker" class="sheet-input" aria-label="Season" hidden></select>
+        <ul id="channels" aria-label="Channels"></ul>
+        <p id="status" class="muted"></p>
+        <section id="guide-view" hidden>
+          <div id="guide-bar">
+            <div id="guide-segments" class="segments" role="tablist"></div>
+            <button id="guide-now" type="button">Now</button>
+          </div>
+          <div id="guide-scroll">
+            <div id="guide-canvas"></div>
+          </div>
+        </section>
+      </section>
+
+      <!-- Player view -->
+      <section id="player-view" hidden>
+        <div id="stage">
+          <video id="video" playsinline preload="auto"></video>
+          <canvas id="canvas"></canvas>
+          <canvas id="wasm-canvas"></canvas>
+          <button id="big-play" aria-label="Play">
+            <svg viewBox="0 0 24 24" width="88" height="88" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+          </button>
+        </div>
+        <div id="seek-row" hidden>
+          <span id="seek-now" class="muted">0:00</span>
+          <input id="seek" type="range" min="0" max="1000" step="1" value="0" aria-label="Seek" />
+          <span id="seek-end" class="muted">0:00</span>
+        </div>
+        <div id="controls">
+          <button id="play" class="icon-btn" aria-label="Play or pause">
+            <svg id="play-icon" viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+          </button>
+          <div id="now-playing">
+            <div id="channel-name"></div>
+            <div id="channel-subline">
+              <span id="channel-sub" class="muted"></span>
+              <span id="codec-tag" class="relay-tag" hidden></span>
+              <span id="relay-tag" class="relay-tag" hidden>via relay</span>
+            </div>
+            <div id="player-epg" class="epg-line" hidden></div>
+          </div>
+          <div id="ctl-right">
+            <label id="canvas-toggle" title="Legacy canvas rendering">
+              <input type="checkbox" id="canvas-mode" />
+              <span>Canvas<br/>legacy</span>
+            </label>
+            <label id="wasm-toggle" title="Experimental libav.js H.264/WebGL decoder (video only)">
+              <input type="checkbox" id="wasm-mode" />
+              <span>WASM<br/>beta</span>
+            </label>
+            <button id="mute" class="icon-btn" aria-label="Mute">
+              <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M4 9v6h4l5 5V4L8 9H4z" fill="currentColor"/><path id="mute-waves" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8 8 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+            <button id="fullscreen" class="icon-btn" aria-label="Fullscreen">
+              <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="epg-sheet" hidden>
+    <button id="epg-backdrop" type="button" aria-label="Close guide details"></button>
+    <div id="epg-card" role="dialog" aria-labelledby="epg-title">
+      <div id="epg-grab"></div>
+      <p id="epg-kicker" class="muted"></p>
+      <h2 id="epg-title"></h2>
+      <p id="epg-time"></p>
+      <p id="epg-desc"></p>
+      <button id="epg-watch" class="btn primary" type="button">Watch</button>
+    </div>
+  </div>
+
+  <!-- Settings sheet -->
+  <div id="sheet" hidden>
+    <div id="sheet-card">
+      <h2>Settings</h2>
+      <label for="m3u-url">Playlist (M3U / M3U8 URL)</label>
+      <input id="m3u-url" class="sheet-input" type="url" placeholder="https://example.com/playlist.m3u" autocomplete="off" spellcheck="false" />
+      <p id="sheet-hint" class="muted">
+        Paste an M3U/M3U8 URL. Non-DRM HLS streams play. DRM-locked services (Netflix, most
+        premium league feeds) will not play. A full Xtream <code>get.php</code> file is often
+        hundreds of MB — use the live API below instead.
+      </p>
+      <div id="setup-row">
+        <button id="gen-setup" class="btn">Generate M3U link</button>
+      </div>
+
+      <h3>Xtream Codes (live only)</h3>
+      <p class="muted sheet-note">
+        Loads categories and live streams from <code>player_api.php</code> and plays each
+        channel as <code>/live/USER/PASS/ID.m3u8</code>. VOD and series are skipped.
+      </p>
+      <label for="xtream-server">Server</label>
+      <input id="xtream-server" class="sheet-input" type="url" placeholder="http://example.com:8080" autocomplete="off" spellcheck="false" />
+      <label for="xtream-user">Username</label>
+      <input id="xtream-user" class="sheet-input" type="text" autocomplete="off" spellcheck="false" />
+      <label for="xtream-pass">Password</label>
+      <input id="xtream-pass" class="sheet-input" type="password" autocomplete="off" spellcheck="false" />
+      <div id="setup-row">
+        <button id="gen-xtream" class="btn">Generate Xtream link</button>
+        <button id="xtream-load" class="btn primary">Load live channels</button>
+      </div>
+
+      <div id="setup-result" hidden>
+        <input id="setup-link" type="text" readonly autocomplete="off" />
+        <button id="copy-setup" class="btn primary">Copy</button>
+      </div>
+      <p id="setup-hint" class="muted">
+        Wire the car without typing: generate a link here (on your phone), open it once in the
+        car's browser. The playlist or Xtream login is saved, and later visits to this site
+        reload it.
+      </p>
+      <h3>Stream relay</h3>
+      <label for="relay-url">Relay URL</label>
+      <input id="relay-url" class="sheet-input" type="url" inputmode="url" placeholder="https://tesla-iptv-relay.dexter-ltkrm.workers.dev" autocomplete="off" spellcheck="false" />
+      <p class="muted sheet-note">
+        Some Xtream live URLs redirect to plain HTTP, which this HTTPS page blocks.
+        Playback tries the stream directly, then once through this relay. Clear the
+        field to disable it.
+      </p>
+      <p id="sheet-error" class="muted" hidden></p>
+      <div id="sheet-actions">
+        <button id="sheet-cancel" class="btn">Cancel</button>
+        <button id="sheet-apply" class="btn primary">Load playlist</button>
+      </div>
+    </div>
+  </div>
+
+</body>
+</html>
