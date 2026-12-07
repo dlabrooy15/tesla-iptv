@@ -218,6 +218,7 @@ export interface CatalogTitle {
   extension: string;
   /** Season/episode label for TV, empty for movies. */
   detail?: string;
+  categoryId?: string;
 }
 
 /** Dexter's library filter: no adult categories and no 4K/UHD categories. */
@@ -274,6 +275,7 @@ export function titlesFromVodStreams(streams: unknown, config: XtreamConfig): Ca
       id,
       name,
       nameKey: name.toLowerCase(),
+      categoryId: row.category_id == null ? undefined : String(row.category_id),
       poster: posterOf(row),
       url: xtreamAssetUrl(config, "movie", id, ext),
       extension: ext,
@@ -296,6 +298,7 @@ export function titlesFromSeriesList(series: unknown): CatalogTitle[] {
       id,
       name,
       nameKey: name.toLowerCase(),
+      categoryId: row.category_id == null ? undefined : String(row.category_id),
       poster: posterOf(row),
       url: "",
       extension: "",
@@ -445,8 +448,8 @@ export async function fetchVodCategories(config: XtreamConfig): Promise<CatalogC
   return categoryRows(await fetchXtreamAction(config, "get_vod_categories"));
 }
 
-export async function fetchVodTitles(config: XtreamConfig, categoryId: string): Promise<CatalogTitle[]> {
-  const payload = await fetchXtreamAction(config, "get_vod_streams", { category_id: categoryId });
+export async function fetchVodTitles(config: XtreamConfig, categoryId?: string): Promise<CatalogTitle[]> {
+  const payload = await fetchXtreamAction(config, "get_vod_streams", categoryId ? { category_id: categoryId } : undefined);
   return titlesFromVodStreams(payload, config);
 }
 
@@ -454,8 +457,8 @@ export async function fetchSeriesCategories(config: XtreamConfig): Promise<Catal
   return categoryRows(await fetchXtreamAction(config, "get_series_categories"));
 }
 
-export async function fetchSeriesTitles(config: XtreamConfig, categoryId: string): Promise<CatalogTitle[]> {
-  const payload = await fetchXtreamAction(config, "get_series", { category_id: categoryId });
+export async function fetchSeriesTitles(config: XtreamConfig, categoryId?: string): Promise<CatalogTitle[]> {
+  const payload = await fetchXtreamAction(config, "get_series", categoryId ? { category_id: categoryId } : undefined);
   return titlesFromSeriesList(payload);
 }
 

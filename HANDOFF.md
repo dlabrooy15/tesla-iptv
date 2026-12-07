@@ -27,3 +27,7 @@ A local native MP4 sample advanced in headless Chrome. Live native and WASM regr
 ## Live WASM audio
 
 Live HLS now selects a supported audio stream and decodes it with libav into the existing WebAudio scheduling clock. ABC East currently advertises AC-3 before AAC Main; the former live player selected AC-3 but only implemented WebCodecs AAC. AAC Main also failed WebCodecs support in headless Chrome. Headless relay playback scheduled nonzero AC-3 buffers and drew frames for ABC East, and scheduled nonzero AAC buffers and drew frames for Fox News. Direct and relayed samples for both channels were byte-identical. These are not listening or Tesla Drive tests; verify actual sound and sync in the car. The stable root remains unchanged and needs a separately approved promotion for this app-side fix.
+
+## Catalog search
+
+Movies and TV Shows now load their full title lists for search from the category screen. A normalized token index is cached in memory and IndexedDB for eight hours; stale entries display immediately while refreshing. Search results are limited to 100 and use the existing playback and episode paths. Only titles in allowed categories are indexed, with adult and 4K title names also excluded. Search clears back to categories. The IndexedDB cache stores no movie playback URLs; account keys are hashed. Run `npx vitest run src/catalog-search.test.ts` for index/filter tests. The existing Tesla Drive and playback validation limitations above still apply.

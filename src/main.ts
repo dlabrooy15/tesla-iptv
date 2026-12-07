@@ -1,3 +1,4 @@
+import { loadCatalog, searchTitles } from "./catalog-search";
 import {
   base64urlDecode,
   base64urlEncode,
@@ -144,6 +145,10 @@ let movieCategories: CatalogCategory[] = [];
 let showCategories: CatalogCategory[] = [];
 const seriesCache = new Map<string, CatalogTitle[]>();
 let browseGen = 0;
+let searchTimer = 0;
+let catalogTitles: CatalogTitle[] | null = null;
+let catalogError = "";
+let catalogGeneration = 0;
 let playingFile: { id: string } | null = null;
 let scrubbing = false;
 let lastProgressSave = 0;
@@ -303,8 +308,26 @@ function renderBrowser(): void {
   let count = 0;
   let emptyNote = "";
   els.seasonPicker.hidden = true;
-  if (browse.library === "movies" && browse.level === "categories") {
-    els.search.placeholder = "Search categories";
+  if (browse.library !== "live" && browse.level === "categories" && els.search.value.trim()) {
+    els.search.placeholder = browse.library === "movies" ? "Search movies" : "Search shows";
+    els.title.textContent = browse.library === "movies" ? "Movies" : "TV Shows";
+    if (!catalogTitles) emptyNote = catalogError || "Loading titles…";
+    else {
+      const results = searchTitles(catalogTitles, els.search.value);
+      count = results.length;
+      if (!count) emptyNote = "No matching titles";
+      const kind = browse.library;
+      for (const title of results) {
+        const category = browse.categories.find((item) => item.id === title.categoryId);
+        if (!category) continue;
+        frag.append(row(title.name, title.poster, () => {
+          if (kind === "movies") playFile(title, `vod:${title.id}`);
+          else { els.search.value = ""; void openSeries(category, title); }
+        }));
+      }
+    }
+  } else if (browse.library === "movies" && browse.level === "categories") {
+    els.search.placeholder = "Search movies";
     els.title.textContent = "Movies";
     const categories = filtered(browse.categories.map((cat) => ({ ...cat, nameKey: cat.name.toLowerCase() })));
     count = categories.length;
@@ -319,7 +342,7 @@ function renderBrowser(): void {
       frag.append(row(title.name, title.poster, () => playFile(title, `vod:${title.id}`)));
     }
   } else if (browse.library === "shows" && browse.level === "categories") {
-    els.search.placeholder = "Search categories";
+    els.search.placeholder = "Search shows";
     els.title.textContent = "TV Shows";
     const categories = filtered(browse.categories.map((cat) => ({ ...cat, nameKey: cat.name.toLowerCase() })));
     count = categories.length;
@@ -422,6 +445,9 @@ async function selectLibrary(next: Library): Promise<void> {
     return;
   }
   browseGen++;
+  catalogGeneration++;
+  catalogTitles = null;
+  catalogError = "";
   library = next;
   els.search.value = "";
   setXtreamChrome(true);
@@ -445,6 +471,16 @@ async function selectLibrary(next: Library): Promise<void> {
     browse = { library: next, level: "categories", categories };
     renderBrowser();
     setStatus(categories.length ? `${categories.length} categories` : "No categories");
+    const generation = catalogGeneration;
+    void loadCatalog(next, config, categories, () => next === "movies" ? fetchVodTitles(config) : fetchSeriesTitles(config), (titles) => {
+      if (generation !== catalogGeneration) return;
+      catalogTitles = titles;
+      if (browse.library === next && browse.level === "categories" && els.search.value.trim()) renderBrowser();
+    }).catch(() => {
+      if (generation !== catalogGeneration) return;
+      catalogError = "Could not load titles. Switch tabs to retry.";
+      if (browse.library === next && browse.level === "categories" && els.search.value.trim()) renderBrowser();
+    });
   } catch (err) {
     setStatus(`Could not load categories: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -461,7 +497,12 @@ function popBrowse(): void {
   }
   if (browse.library === "shows" && browse.level === "episodes") {
     const category = browse.category;
-    const series = seriesCache.get(category.id) || [];
+    const series = seriesCache.get(category.id);
+    if (!series?.length) {
+      browse = { library: "shows", level: "categories", categories: showCategories };
+      renderBrowser();
+      return;
+    }
     browse = { library: "shows", level: "series", category, series };
     renderBrowser();
     setStatus("");
@@ -1087,7 +1128,11 @@ els.search.addEventListener("input", () => {
     return;
   }
   if (library === "live") renderList(els.search.value);
-  else renderBrowser();
+  else {
+    window.clearTimeout(searchTimer);
+    if (!els.search.value.trim()) renderBrowser();
+    else searchTimer = window.setTimeout(() => renderBrowser(), 200);
+  }
 });
 
 els.mediaTabs.addEventListener("click", (event) => {
