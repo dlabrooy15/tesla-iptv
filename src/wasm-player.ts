@@ -578,6 +578,8 @@ class NativeAacAudio {
     }
   }
 
+  get audioContext(): AudioContext | null { return this.context; }
+
   get status(): string {
     return this._status;
   }
@@ -1298,6 +1300,17 @@ export class WasmHlsPlayer {
   private mediaTime = 0;
   private seekSeconds: number | null = null;
   private pcm: PcmOutput | null = null;
+  private audioCodec = "";
+
+  get audioInfo(): { codec: string; state: string; sampleRate: number | null; needsGesture: boolean } {
+    const context = this.pcm?.audioContext ?? this.audio?.audioContext;
+    return { codec: this.audioCodec || "probing", state: context?.state ?? "unavailable", sampleRate: context?.sampleRate ?? null, needsGesture: !this.isPaused && context?.state === "suspended" };
+  }
+
+  enableSound(): void {
+    this.audio?.resume();
+    this.pcm?.resume();
+  }
 
   get duration(): number {
     return this.mediaDuration;
@@ -1354,6 +1367,7 @@ export class WasmHlsPlayer {
 
   stop(): void {
     this.generation++;
+    this.audioCodec = "";
     this.isPaused = false;
     this.abortController?.abort();
     this.abortController = null;
@@ -1621,6 +1635,7 @@ export class WasmHlsPlayer {
         break;
       }
     }
+    this.audioCodec = audioCodec || "none";
     const audioStream = audioIndex >= 0 ? streams[audioIndex] : null;
     let liveAudioDecoder: { context: any; packet: any; frame: any } | null = null;
     if (this.audio && audioStream) {
@@ -2154,10 +2169,12 @@ export class WasmHlsPlayer {
       }
       if (["aac", "mp3", "mp2", "opus", "ac3", "eac3", "flac"].includes(name)) break;
     }
+    this.audioCodec = audioCodec || "none";
     const audioStream = audioIndex >= 0 ? streams[audioIndex] : null;
     const videoCodec = String(await libav.avcodec_get_name(stream.codec_id) || "video");
     const container = (url.split("?")[0].split(".").pop() || "file").split("/").pop() || "file";
     const hevc = /hevc|h265/i.test(videoCodec);
+    this.audioCodec = audioCodec || "none";
     const codecLabel = [videoCodec.toUpperCase(), audioCodec ? audioCodec.toUpperCase() : "", container.toUpperCase()]
       .filter(Boolean)
       .join(" · ") + (hevc ? " · may be slow" : "");
@@ -2446,9 +2463,11 @@ class PcmOutput {
     void this.context.resume().catch(() => {});
   }
 
-  resume(): void { void this.context?.resume(); }
+  get audioContext(): AudioContext | null { return this.context; }
 
-  suspend(): void { void this.context?.suspend(); }
+  resume(): void { void this.context?.resume().catch(() => {}); }
+
+  suspend(): void { void this.context?.suspend().catch(() => {}); }
 
   setMuted(muted: boolean): void {
     if (this.gain) this.gain.gain.value = muted ? 0 : 1;

@@ -1264,6 +1264,14 @@ els.seek.addEventListener("change", () => {
 const decoderChoice = $<HTMLSelectElement>("#decoder-choice");
 const decoderStats = $<HTMLElement>("#decoder-stats");
 const statsToggle = $<HTMLButtonElement>("#stats-toggle");
+const enableSound = $<HTMLButtonElement>("#enable-sound");
+let decoderStatsText = "";
+enableSound.addEventListener("click", () => wasmPlayer.enableSound());
+window.setInterval(() => {
+  const info = wasmPlayer.audioInfo;
+  enableSound.hidden = !wasmActive || !info.needsGesture;
+  if (wasmActive) decoderStats.textContent = `${decoderStatsText} · audio ${info.codec} · AudioContext ${info.state}${info.sampleRate ? ` ${info.sampleRate} Hz` : ""}`;
+}, 250);
 decoderChoice.value = localStorage.getItem("tesla-iptv.decoder") || "auto";
 decoderChoice.addEventListener("change", () => {
   localStorage.setItem("tesla-iptv.decoder", decoderChoice.value);
@@ -1287,7 +1295,7 @@ updateStatsVisibility();
 
 window.addEventListener("wasm:status", (e) => {
   const detail = (e as CustomEvent).detail as { message?: string; frames?: number; decoder?: string; displayFps?: number; droppedFrames?: number; avOffsetMs?: number | null; queueDepth?: number } | undefined;
-  if (detail?.decoder) decoderStats.textContent = `${detail.decoder} · ${(detail.displayFps ?? 0).toFixed(1)} fps · ${detail.droppedFrames ?? 0} dropped · A/V ${detail.avOffsetMs == null ? "—" : `${detail.avOffsetMs.toFixed(0)} ms`} · queue ${detail.queueDepth ?? 0}`;
+  if (detail?.decoder) decoderStatsText = `${detail.decoder} · ${(detail.displayFps ?? 0).toFixed(1)} fps · ${detail.droppedFrames ?? 0} dropped · A/V ${detail.avOffsetMs == null ? "—" : `${detail.avOffsetMs.toFixed(0)} ms`} · queue ${detail.queueDepth ?? 0}`;
   if (detail && typeof detail.frames === "number" && detail.frames > 0) markMedia();
   if (!wasmActive) return;
   if (detail?.message) els.channelSub.textContent = detail.message;

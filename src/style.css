@@ -663,3 +663,6 @@ button, input { touch-action: manipulation; }
 #decoder-stats[hidden] { display: none; }
 .decoder-control, #stats-toggle { color: var(--text); font-size: 12px; }
 .decoder-control select, #stats-toggle { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 7px; }
+
+#enable-sound { position: absolute; z-index: 5; left: 50%; top: 20%; transform: translateX(-50%); padding: 14px 20px; border: 1px solid white; border-radius: 8px; background: #171717; color: white; font-size: 18px; }
+#enable-sound[hidden] { display: none; }
