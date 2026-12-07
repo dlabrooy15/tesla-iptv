@@ -51,7 +51,6 @@ const els = {
   playerView: $<HTMLElement>("#player-view"),
   mediaTabs: $<HTMLElement>("#media-tabs"),
   search: $<HTMLInputElement>("#search"),
-  seasonPicker: $<HTMLSelectElement>("#season-picker"),
   channels: $<HTMLOListElement>("#channels"),
   seekRow: $<HTMLElement>("#seek-row"),
   seek: $<HTMLInputElement>("#seek"),
@@ -138,7 +137,6 @@ type Browse =
   | { library: "shows"; level: "episodes"; category: CatalogCategory; show: CatalogTitle; episodes: CatalogTitle[] };
 let library: Library = "live";
 let browse: Browse = { library: "live" };
-let selectedSeason = "";
 let movieCategories: CatalogCategory[] = [];
 let showCategories: CatalogCategory[] = [];
 const seriesCache = new Map<string, CatalogTitle[]>();
@@ -301,7 +299,6 @@ function renderBrowser(): void {
   const frag = document.createDocumentFragment();
   let count = 0;
   let emptyNote = "";
-  els.seasonPicker.hidden = true;
   if (browse.library === "movies" && browse.level === "categories") {
     els.search.placeholder = "Search categories";
     els.title.textContent = "Movies";
@@ -334,17 +331,7 @@ function renderBrowser(): void {
   } else if (browse.library === "shows" && browse.level === "episodes") {
     els.search.placeholder = "Search episodes";
     els.title.textContent = browse.show.name;
-    const seasons = [...new Set(browse.episodes.map((episode) => episode.detail?.match(/^S(\d+)/)?.[1] || "0"))].sort((a, b) => Number(a) - Number(b));
-    if (!seasons.includes(selectedSeason)) selectedSeason = seasons[0] || "";
-    els.seasonPicker.replaceChildren(...seasons.map((season) => {
-      const option = document.createElement("option");
-      option.value = season;
-      option.textContent = `Season ${Number(season)}`;
-      return option;
-    }));
-    els.seasonPicker.value = selectedSeason;
-    els.seasonPicker.hidden = seasons.length === 0;
-    const episodes = filtered(browse.episodes.filter((episode) => (episode.detail?.match(/^S(\d+)/)?.[1] || "0") === selectedSeason));
+    const episodes = filtered(browse.episodes);
     count = episodes.length;
     if (!browse.episodes.length) emptyNote = "No playable episodes";
     for (const episode of episodes) {
@@ -406,7 +393,6 @@ async function openSeries(category: CatalogCategory, show: CatalogTitle): Promis
   try {
     const episodes = await fetchSeriesEpisodes(config, show.id);
     if (gen !== browseGen) return;
-    selectedSeason = "";
     browse = { library: "shows", level: "episodes", category, show, episodes };
     renderBrowser();
     setStatus(episodes.length ? `${episodes.length} playable episodes` : "No playable episodes");
@@ -1390,8 +1376,3 @@ if (useXtream) {
   const initialUrl = localStorage.getItem(LS_M3U) ?? DEFAULT_M3U;
   loadChannels(initialUrl, m3uWired ? "(wired from setup link)" : "");
 }
-
-els.seasonPicker.addEventListener("change", () => {
-  selectedSeason = els.seasonPicker.value;
-  renderBrowser();
-});
