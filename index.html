@@ -7,8 +7,8 @@
   <link rel="manifest" href="manifest.webmanifest" />
   <title>Tesla IPTV</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
-  <script type="module" crossorigin src="/tesla-iptv/assets/index-D4O6xn61.js"></script>
-  <link rel="stylesheet" crossorigin href="/tesla-iptv/assets/index-Q9jhVYBk.css">
+  <script type="module" crossorigin src="/tesla-iptv/assets/index-Dk9ckTZp.js"></script>
+  <link rel="stylesheet" crossorigin href="/tesla-iptv/assets/index-BhEfwJ-M.css">
 </head>
 <body>
   <div id="app">
@@ -25,6 +25,11 @@
     <main id="main">
       <!-- Channel list view -->
       <section id="list-view">
+        <div id="media-tabs" hidden>
+          <button type="button" class="tab is-on" data-library="live">Live TV</button>
+          <button type="button" class="tab" data-library="movies">Movies</button>
+          <button type="button" class="tab" data-library="shows">TV Shows</button>
+        </div>
         <div id="list-head">
           <input id="search" type="search" placeholder="Search channels" autocomplete="off" />
           <span id="count" class="muted"></span>
@@ -42,6 +47,11 @@
           <button id="big-play" aria-label="Play">
             <svg viewBox="0 0 24 24" width="88" height="88" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
           </button>
+        </div>
+        <div id="seek-row" hidden>
+          <span id="seek-now" class="muted">0:00</span>
+          <input id="seek" type="range" min="0" max="1000" step="1" value="0" aria-label="Seek" />
+          <span id="seek-end" class="muted">0:00</span>
         </div>
         <div id="controls">
           <button id="play" class="icon-btn" aria-label="Play or pause">
