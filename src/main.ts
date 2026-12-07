@@ -1283,7 +1283,7 @@ enableSound.addEventListener("click", () => wasmPlayer.enableSound());
 window.setInterval(() => {
   const info = wasmPlayer.audioInfo;
   enableSound.hidden = !wasmActive || !info.needsGesture;
-  if (wasmActive) decoderStats.textContent = `${decoderStatsText} · audio ${info.codec} · AudioContext ${info.state}${info.sampleRate ? ` ${info.sampleRate} Hz` : ""}`;
+  if (wasmActive) decoderStats.textContent = `${decoderStatsText} · audio ${info.codec} ${info.channels}ch · ${info.path} · ${(info.buffered / 1000).toFixed(1)}s buffered · ${info.underruns} underruns · AudioContext ${info.state}${info.sampleRate ? ` ${info.sampleRate} Hz` : ""}`;
 }, 250);
 decoderChoice.value = localStorage.getItem("tesla-iptv.decoder") || "auto";
 decoderChoice.addEventListener("change", () => {

@@ -453,6 +453,11 @@ class NativeAacAudio {
   private baseContextTime = 0;
   private clockEpochs: Array<{ baseMediaSeconds: number; baseContextTime: number }> = [];
   private discontinuities = 0;
+  private live = false;
+  private underruns = 0;
+  private targetLead = 1.2;
+  private lastMediaEnd: number | null = null;
+  private inputChannels = 0;
   private scheduledUntil = 0;
   private discardedAudioSeconds = 0;
   private scheduledAudioSeconds = 0;
@@ -515,8 +520,11 @@ class NativeAacAudio {
     if (!context || !clock) return 250;
     const speakerContextNow = clock.contextTime + (performance.now() - clock.wallMs) / 1000;
     const latencySec = Math.max(0, Math.min(0.5, context.currentTime - speakerContextNow));
-    return Math.max(250, Math.min(600, Math.round(latencySec * 1000 + 120)));
+    return this.live ? 1200 : Math.max(250, Math.min(600, Math.round(latencySec * 1000 + 120)));
   }
+
+  get liveTargetLead(): number { return this.targetLead; }
+  get isLive(): boolean { return this.live; }
 
   get bufferedAheadSeconds(): number {
     return this.context && this.baseMediaSeconds !== null
@@ -524,10 +532,12 @@ class NativeAacAudio {
       : 0;
   }
 
-  get audioStats(): { aheadMs: number; discardedMs: number; batches: number; missed: number; pendingMs: number; decoderQueue: number; discontinuities: number } {
+  get audioStats(): { aheadMs: number; discardedMs: number; batches: number; missed: number; pendingMs: number; decoderQueue: number; discontinuities: number; underruns: number; channels: number } {
     const pending = this.pendingAudio;
     return {
       aheadMs: Math.round(this.bufferedAheadSeconds * 1000),
+      underruns: this.underruns,
+      channels: this.inputChannels,
       discardedMs: Math.round(this.discardedAudioSeconds * 1000),
       batches: this.scheduledAudioBatches,
       missed: this.discardedAudioBatches,
@@ -834,6 +844,7 @@ class NativeAacAudio {
   }
 
   enableLibav(codec: string): void {
+    this.live = true;
     this.configured = true;
     this._status = `libav ${codec}`;
   }
@@ -867,6 +878,7 @@ class NativeAacAudio {
 
     try {
       const channels = audioData.numberOfChannels;
+      this.inputChannels = channels;
       const frames = audioData.numberOfFrames;
       const sampleRate = audioData.sampleRate;
       const mediaSeconds = audioData.timestamp / 1_000_000;
@@ -942,6 +954,42 @@ class NativeAacAudio {
       const buffer = stereoBuffer(context, this.stagingPlanes, pending.frames, pending.sampleRate);
 
       const mediaSeconds = pending.startMediaSeconds;
+      if (this.live) {
+        const now = context.currentTime;
+        const wasScheduled = this.scheduledAudioBatches > 0;
+        let start = wasScheduled ? this.scheduledUntil : Math.max(now + 0.005, this.baseContextTime + mediaSeconds - this.baseMediaSeconds);
+        const jump = this.lastMediaEnd !== null && Math.abs(mediaSeconds - this.lastMediaEnd) > 0.25;
+        const underrun = wasScheduled && start < now + 0.005;
+        if (underrun) {
+          this.underruns++;
+          this.targetLead = Math.min(1.5, this.targetLead + 0.1);
+          start = now + 0.02;
+        }
+        if (jump) this.discontinuities++;
+        // Update the video clock whenever timestamps jump or the output timeline
+        // had to be restarted. Audio is never trimmed to catch up with video.
+        if (!wasScheduled || jump || start !== this.scheduledUntil) {
+          this.baseMediaSeconds = mediaSeconds;
+          this.baseContextTime = start;
+          this.clockEpochs.push({ baseMediaSeconds: mediaSeconds, baseContextTime: start });
+          if (this.clockEpochs.length > 4) this.clockEpochs.shift();
+        }
+        const source = context.createBufferSource();
+        source.buffer = buffer;
+        // Fade the restart to avoid an abrupt click after an unavoidable underrun.
+        const envelope = context.createGain();
+        envelope.gain.setValueAtTime(underrun ? 0 : 1, start);
+        if (underrun) envelope.gain.linearRampToValueAtTime(1, start + 0.005);
+        source.connect(envelope);
+        envelope.connect(gain);
+        source.onended = () => { source.disconnect(); envelope.disconnect(); };
+        source.start(start);
+        this.scheduledUntil = start + buffer.duration;
+        this.lastMediaEnd = mediaSeconds + buffer.duration;
+        this.scheduledAudioBatches++;
+        this.scheduledAudioSeconds += buffer.duration;
+        return;
+      }
       let startAt = this.baseContextTime + (mediaSeconds - this.baseMediaSeconds);
       const nowContext = context.currentTime;
       const earliest = nowContext + 0.005;
@@ -1338,10 +1386,11 @@ export class WasmHlsPlayer {
   private seekSeconds: number | null = null;
   private pcm: PcmOutput | null = null;
   private audioCodec = "";
+  private audioPath = "direct";
 
-  get audioInfo(): { codec: string; state: string; sampleRate: number | null; needsGesture: boolean } {
+  get audioInfo(): { codec: string; state: string; sampleRate: number | null; needsGesture: boolean; path: string; buffered: number; underruns: number; channels: number } {
     const context = this.pcm?.audioContext ?? this.audio?.audioContext;
-    return { codec: this.audioCodec || "probing", state: context?.state ?? "unavailable", sampleRate: context?.sampleRate ?? null, needsGesture: !this.isPaused && context?.state === "suspended" };
+    return { path: this.audioPath, buffered: this.audio?.audioStats.aheadMs ?? 0, underruns: this.audio?.audioStats.underruns ?? 0, channels: this.audio?.audioStats.channels ?? 0, codec: this.audioCodec || "probing", state: context?.state ?? "unavailable", sampleRate: context?.sampleRate ?? null, needsGesture: !this.isPaused && context?.state === "suspended" };
   }
 
   soundTest(): void { this.audio?.soundTest(); }
@@ -1429,6 +1478,7 @@ export class WasmHlsPlayer {
 
   async load(url: string): Promise<void> {
     this.stop();
+    this.audioPath = relayBaseOf(url) ? "relay" : "direct";
     const generation = this.generation;
     const abortController = new AbortController();
     this.abortController = abortController;
@@ -1949,7 +1999,7 @@ export class WasmHlsPlayer {
             outOfEpochFrames++;
             if (outOfEpochFrames >= 5) {
               outOfEpochFrames = 0;
-              this.audio.setMasterClock(queued.mediaSeconds, presentedAt);
+              if (!this.audio.isLive) this.audio.setMasterClock(queued.mediaSeconds, presentedAt);
               avDriftMs = 0;
               avDriftEma = 0;
               hasDriftSample = false;
@@ -1974,7 +2024,7 @@ export class WasmHlsPlayer {
           const discLabel = a?.discontinuities ? ` · disc ${a.discontinuities}` : "";
 
           emitStatus({
-            message: `WASM beta · ${this.renderer?.backend ?? "GL"} · ${queued.frame.width}×${queued.frame.height} · ${displayFps.toFixed(1)} display fps · ${sourceFps.toFixed(1)} source fps · ${rafFps.toFixed(1)} rAF fps · ${decodeFps.toFixed(1)} decode fps · render ${renderMsEma.toFixed(1)}ms · ${droppedFrames} dropped · q${frameQueue.length} · pf${prefetchQueue.length} · pre ${startupSkipped} · AV ${avDriftMs >= 0 ? "+" : ""}${avDriftMs.toFixed(0)}/${avDriftEma >= 0 ? "+" : ""}${avDriftEma.toFixed(0)}ms · init ${initialSyncMs >= 0 ? "+" : ""}${initialSyncMs.toFixed(0)}ms · audio ${a?.aheadMs ?? 0}ms ahead/${a?.discardedMs ?? 0}ms late · aq${a?.decoderQueue ?? 0} · vpk${compressedVideoQueue.length}${discLabel} · live HLS · ${this.audio?.status ?? "video only"}`,
+            message: `WASM beta · ${this.renderer?.backend ?? "GL"} · ${queued.frame.width}×${queued.frame.height} · ${displayFps.toFixed(1)} display fps · ${sourceFps.toFixed(1)} source fps · ${rafFps.toFixed(1)} rAF fps · ${decodeFps.toFixed(1)} decode fps · render ${renderMsEma.toFixed(1)}ms · ${droppedFrames} dropped · q${frameQueue.length} · pf${prefetchQueue.length} · pre ${startupSkipped} · AV ${avDriftMs >= 0 ? "+" : ""}${avDriftMs.toFixed(0)}/${avDriftEma >= 0 ? "+" : ""}${avDriftEma.toFixed(0)}ms · init ${initialSyncMs >= 0 ? "+" : ""}${initialSyncMs.toFixed(0)}ms · audio ${((a?.aheadMs ?? 0) / 1000).toFixed(1)}s buffered · underruns ${a?.underruns ?? 0} · ${a?.channels ?? 0}ch · aq${a?.decoderQueue ?? 0} · vpk${compressedVideoQueue.length}${discLabel} · live HLS · ${this.audio?.status ?? "video only"}`,
             frames: presentedFrames,
             decodedFrames,
             droppedFrames,
@@ -2043,7 +2093,7 @@ export class WasmHlsPlayer {
       // Only decode small batches of compressed packets to keep a lean video
       // presentation cushion. Small batches (3 packets) keep worker turn-around
       // short so AAC demux is never starved and IPC bursts stay small.
-      if (compressedVideoQueue.length && frameQueue.length < 10) {
+      if (compressedVideoQueue.length && frameQueue.length < 10 && (syncState === "waiting" || !audioStream || (this.audio?.bufferedAheadSeconds ?? 0) >= (this.audio?.liveTargetLead ?? 1.2))) {
         const batch = compressedVideoQueue.splice(0, 3);
         for (const p of batch) compressedVideoBytes -= p.data?.byteLength || 0;
         const decodeStart = performance.now();
@@ -2081,7 +2131,7 @@ export class WasmHlsPlayer {
       // cheap to queue; raw YUV420 is not. Bound the compressed queue to 12 MiB.
       const audioAhead = this.audio?.bufferedAheadSeconds ?? 0;
       const needsAudio = !!audioStream && syncState !== "waiting";
-      const shouldReadAhead = syncState === "waiting" || (needsAudio && audioAhead < 0.8);
+      const shouldReadAhead = syncState === "waiting" || (needsAudio && audioAhead < (this.audio?.liveTargetLead ?? 1.2));
       const videoNeedsPackets = compressedVideoQueue.length < 12 && frameQueue.length < 14;
 
       if (compressedVideoBytes >= 12 * 1024 * 1024 ||
