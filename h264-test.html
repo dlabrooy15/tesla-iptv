@@ -105,7 +105,7 @@ async function runTest(){
  $('run').disabled=true;$('log').textContent='';status('loading libav.js…');$('frames').textContent='—';$('decodefps').textContent='—';$('xrt').textContent='—';$('renderfps').textContent='—';
  try{
   window.LibAV={base:'./libav-h264'};
-  await loadScript('./libav-h264/libav-6.10.9.0-h264-poc.js');
+  await loadScript('./libav-h264/libav-6.10.9.0-vod.js');
   status('initializing WASM…');
   const libav=await LibAV.LibAV({noworker:true});
   status('fetching sample…');
