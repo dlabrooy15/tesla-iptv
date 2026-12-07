@@ -73,7 +73,7 @@ const els = {
   epgWatch: $<HTMLButtonElement>("#epg-watch"),
   epgBackdrop: $<HTMLButtonElement>("#epg-backdrop"),
   playerEpg: $<HTMLElement>("#player-epg"),
-  video: $<HTMLVideoElement>("#video"),
+  get video(): HTMLVideoElement { return document.querySelector<HTMLVideoElement>("#video")!; },
   canvas: $<HTMLCanvasElement>("#canvas"),
   wasmCanvas: $<HTMLCanvasElement>("#wasm-canvas"),
   bigPlay: $<HTMLButtonElement>("#big-play"),
@@ -118,7 +118,15 @@ const LARGE_LIST = 400;
 const GROUP_PAGE = 200;
 const SEARCH_CAP = 250;
 
-const player = new Player(els.video, els.canvas);
+const player = new Player(() => {
+  const video = document.createElement("video");
+  video.id = "video";
+  video.playsInline = true;
+  video.preload = "auto";
+  els.stage.prepend(video);
+  bindVideoEvents(video);
+  return video;
+}, els.canvas);
 const wasmPlayer = new WasmHlsPlayer(els.wasmCanvas);
 let playGen = 0;
 let stallTimer = 0;
@@ -1200,26 +1208,29 @@ els.fullscreen.addEventListener("click", () => {
   else void els.stage.requestFullscreen().catch(() => {});
 });
 
-els.video.addEventListener("play", updatePlayUI);
-els.video.addEventListener("loadedmetadata", () => {
-  if (!playingFile || wasmActive) return;
-  paintSeek(els.video.currentTime, els.video.duration);
-});
-els.video.addEventListener("timeupdate", () => {
-  if (!playingFile || wasmActive) return;
-  paintSeek(els.video.currentTime, els.video.duration);
-  const now = performance.now();
-  if (now - lastProgressSave > 5000) {
-    lastProgressSave = now;
-    savePlayingProgress();
-  }
-});
-els.video.addEventListener("playing", markMedia);
-els.video.addEventListener("loadeddata", () => {
-  if (els.video.videoWidth > 0 || els.video.readyState >= 2) markMedia();
-});
-els.video.addEventListener("pause", updatePlayUI);
-els.video.addEventListener("volumechange", updateMuteUI);
+function bindVideoEvents(video: HTMLVideoElement): void {
+  video.addEventListener("play", updatePlayUI);
+  video.addEventListener("loadedmetadata", () => {
+    if (!playingFile || wasmActive) return;
+    paintSeek(video.currentTime, video.duration);
+  });
+  video.addEventListener("timeupdate", () => {
+    if (!playingFile || wasmActive) return;
+    paintSeek(video.currentTime, video.duration);
+    const now = performance.now();
+    if (now - lastProgressSave > 5000) {
+      lastProgressSave = now;
+      savePlayingProgress();
+    }
+  });
+  video.addEventListener("playing", markMedia);
+  video.addEventListener("loadeddata", () => {
+    if (video.videoWidth > 0 || video.readyState >= 2) markMedia();
+  });
+  video.addEventListener("pause", updatePlayUI);
+  video.addEventListener("volumechange", updateMuteUI);
+
+}
 
 window.addEventListener("player:error", (e) => {
   const detail = (e as CustomEvent).detail;
@@ -1264,6 +1275,8 @@ els.seek.addEventListener("change", () => {
 const decoderChoice = $<HTMLSelectElement>("#decoder-choice");
 const decoderStats = $<HTMLElement>("#decoder-stats");
 const statsToggle = $<HTMLButtonElement>("#stats-toggle");
+document.querySelector("#sound-test")!.addEventListener("click", () => { if (wasmActive) wasmPlayer.soundTest(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && wasmActive && !wasmPlayer.paused) wasmPlayer.enableSound(); });
 const enableSound = $<HTMLButtonElement>("#enable-sound");
 let decoderStatsText = "";
 enableSound.addEventListener("click", () => wasmPlayer.enableSound());

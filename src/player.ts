@@ -14,7 +14,15 @@ export type RenderMode = "video" | "canvas";
 export class Player {
   mode: RenderMode = "video";
 
-  private video: HTMLVideoElement;
+  private videoElement: HTMLVideoElement | null = null;
+  private mutedValue = false;
+  private get video(): HTMLVideoElement {
+    if (!this.videoElement) {
+      this.videoElement = this.createVideo();
+      this.videoElement.muted = this.mutedValue;
+    }
+    return this.videoElement;
+  }
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D | null;
   private hls: Hls | null = null;
@@ -26,8 +34,7 @@ export class Player {
   private lastUrl: string | null = null;
   private alive = false;
 
-  constructor(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
-    this.video = video;
+  constructor(private createVideo: () => HTMLVideoElement, canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
     this.cssWidth = canvas.clientWidth;
@@ -134,9 +141,9 @@ export class Player {
 
   setMode(mode: RenderMode): void {
     this.mode = mode;
-    this.video.classList.toggle("offscreen", mode === "canvas");
+    this.videoElement?.classList.toggle("offscreen", mode === "canvas");
     this.canvas.classList.toggle("active", mode === "canvas");
-    if (mode === "canvas") this.startBlit();
+    if (mode === "canvas" && this.videoElement) this.startBlit();
     else this.stopBlit();
   }
 
@@ -216,28 +223,29 @@ export class Player {
   }
 
   play(): void {
-    void this.video.play().catch(() => {});
+    if (this.videoElement) void this.videoElement.play().catch(() => {});
   }
 
   pause(): void {
-    this.video.pause();
+    this.videoElement?.pause();
   }
 
   toggle(): void {
-    if (this.video.paused) this.play();
+    if (this.paused) this.play();
     else this.pause();
   }
 
   get paused(): boolean {
-    return this.video.paused;
+    return this.videoElement?.paused ?? true;
   }
 
   setMuted(m: boolean): void {
-    this.video.muted = m;
+    this.mutedValue = m;
+    if (this.videoElement) this.videoElement.muted = m;
   }
 
   get muted(): boolean {
-    return this.video.muted;
+    return this.videoElement?.muted ?? this.mutedValue;
   }
 
   stop(): void {
@@ -247,10 +255,14 @@ export class Player {
       this.hls.destroy();
       this.hls = null;
     }
-    const v = this.video;
+    const v = this.videoElement;
+    if (!v) return;
+    this.mutedValue = v.muted;
     v.onerror = null;
     v.pause();
     v.removeAttribute("src");
     v.load();
+    v.remove();
+    this.videoElement = null;
   }
 }

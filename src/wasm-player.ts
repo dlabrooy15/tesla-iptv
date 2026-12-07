@@ -416,6 +416,28 @@ function aacCodecForObjectType(audioObjectType: number): string {
   return `mp4a.40.${audioObjectType || 2}`;
 }
 
+// FFmpeg's usual 5.1 order: FL, FR, FC, LFE, BL/SL, BR/SR.
+function stereoBuffer(context: AudioContext, planes: Float32Array[], frames: number, rate: number): AudioBuffer {
+  const buffer = context.createBuffer(2, frames, rate);
+  const left = buffer.getChannelData(0), right = buffer.getChannelData(1);
+  const n = planes.length;
+  for (let i = 0; i < frames; i++) {
+    if (n === 1) { left[i] = right[i] = planes[0][i]; continue; }
+    let l = planes[0][i], r = planes[1][i];
+    if (n >= 3) { l += planes[2][i] * 0.707; r += planes[2][i] * 0.707; }
+    if (n >= 4) { l += planes[3][i] * 0.5; r += planes[3][i] * 0.5; }
+    for (let c = 4; c < n; c++) { if (c % 2 === 0) l += planes[c][i] * 0.707; else r += planes[c][i] * 0.707; }
+    const scale = n > 2 ? 1 / (1 + 0.707 + (n >= 4 ? 0.5 : 0) + Math.ceil(Math.max(0, n - 4) / 2) * 0.707) : 1;
+    left[i] = l * scale; right[i] = r * scale;
+  }
+  return buffer;
+}
+
+function configureAudio(context: AudioContext): void {
+  try { context.destination.channelCount = Math.min(2, context.destination.maxChannelCount); } catch { /* browser controls output */ }
+  try { context.destination.channelInterpretation = "speakers"; } catch { /* browser controls output */ }
+}
+
 class NativeAacAudio {
   private context: AudioContext | null = null;
   private gain: GainNode | null = null;
@@ -563,9 +585,16 @@ class NativeAacAudio {
     try {
       // Construct synchronously while the channel click is still a user gesture.
       const context = new ContextCtor({ latencyHint: "interactive" }) as AudioContext;
+      configureAudio(context);
       const gain = context.createGain();
       gain.gain.value = muted ? 0 : 1;
       gain.connect(context.destination);
+      // Keep an active silent source attached across output-route changes.
+      const silence = context.createBufferSource();
+      silence.buffer = context.createBuffer(2, 128, context.sampleRate);
+      silence.loop = true;
+      silence.connect(gain);
+      silence.start();
       this.context = context;
       this.gain = gain;
       context.addEventListener("statechange", () => {
@@ -579,6 +608,18 @@ class NativeAacAudio {
   }
 
   get audioContext(): AudioContext | null { return this.context; }
+  get outputGain(): GainNode | null { return this.gain; }
+  soundTest(): void {
+    const context = this.context, gain = this.gain;
+    if (!context || !gain) return;
+    void context.resume().catch(() => {});
+    const buffer = context.createBuffer(2, context.sampleRate, context.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const data = buffer.getChannelData(c);
+      for (let i = 0; i < data.length; i++) data[i] = 0.2 * Math.sin(2 * Math.PI * 440 * i / context.sampleRate) * Math.min(1, i / 480, (data.length - i) / 480);
+    }
+    const source = context.createBufferSource(); source.buffer = buffer; source.connect(gain); source.onended = () => source.disconnect(); source.start();
+  }
 
   get status(): string {
     return this._status;
@@ -898,11 +939,7 @@ class NativeAacAudio {
     }
 
     try {
-      const buffer = context.createBuffer(pending.channels, pending.frames, pending.sampleRate);
-
-      for (let channel = 0; channel < pending.channels; channel++) {
-        buffer.getChannelData(channel).set(this.stagingPlanes[channel].subarray(0, pending.frames));
-      }
+      const buffer = stereoBuffer(context, this.stagingPlanes, pending.frames, pending.sampleRate);
 
       const mediaSeconds = pending.startMediaSeconds;
       let startAt = this.baseContextTime + (mediaSeconds - this.baseMediaSeconds);
@@ -1306,6 +1343,8 @@ export class WasmHlsPlayer {
     const context = this.pcm?.audioContext ?? this.audio?.audioContext;
     return { codec: this.audioCodec || "probing", state: context?.state ?? "unavailable", sampleRate: context?.sampleRate ?? null, needsGesture: !this.isPaused && context?.state === "suspended" };
   }
+
+  soundTest(): void { this.audio?.soundTest(); }
 
   enableSound(): void {
     this.audio?.resume();
@@ -2195,7 +2234,8 @@ export class WasmHlsPlayer {
           codecpar: audioStream.codecpar,
         });
         audioDecoder = { context: audioContext, packet: audioPacket, frame: audioFrame };
-        this.pcm = new PcmOutput(this.isMuted);
+        if (!this.audio?.audioContext || !this.audio.outputGain) throw new Error("Web Audio unavailable");
+        this.pcm = new PcmOutput(this.isMuted, this.audio.audioContext, this.audio.outputGain);
       } catch (error) {
         emitStatus({ message: `Audio decoder failed (${audioCodec}): ${error instanceof Error ? error.message : String(error)}` });
       }
@@ -2452,15 +2492,11 @@ class PcmOutput {
   private anchorMedia: number | null = null;
   private anchorContext = 0;
 
-  constructor(muted: boolean) {
-    const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctor) return;
-    this.context = new Ctor();
-    this.gain = this.context.createGain();
-    this.gain.gain.value = muted ? 0 : 1;
-    this.gain.connect(this.context.destination);
-    this.nextTime = this.context.currentTime;
-    void this.context.resume().catch(() => {});
+  constructor(_muted: boolean, context: AudioContext, gain: GainNode) {
+    this.context = context;
+    this.gain = gain;
+    this.nextTime = context.currentTime;
+    void context.resume().catch(() => {});
   }
 
   get audioContext(): AudioContext | null { return this.context; }
@@ -2484,7 +2520,6 @@ class PcmOutput {
 
   stop(): void {
     this.reset();
-    void this.context?.close().catch(() => {});
     this.context = null;
     this.gain = null;
   }
@@ -2506,13 +2541,13 @@ class PcmOutput {
     const planar = Array.isArray(frame.data);
     const channels = frame.channels || (planar ? frame.data.length : 1);
     const rate = frame.sample_rate || 48000;
-    const buffer = this.context.createBuffer(channels, samples, rate);
+    const planes = Array.from({ length: channels }, () => new Float32Array(samples));
     // FFmpeg AVSampleFormat: packed and planar variants share a sample type.
     const format = frame.format;
     const scale = format === 1 || format === 6 ? 32768
       : format === 2 || format === 7 ? 2147483648 : 1;
     for (let channel = 0; channel < channels; channel++) {
-      const out = buffer.getChannelData(channel);
+      const out = planes[channel];
       const source = planar ? frame.data[channel] : frame.data;
       if (!source) continue;
       for (let i = 0; i < samples; i++) {
@@ -2525,6 +2560,7 @@ class PcmOutput {
         else throw new Error(`Unsupported PCM sample format ${format}`);
       }
     }
+    const buffer = stereoBuffer(this.context, planes, samples, rate);
     const node = this.context.createBufferSource();
     node.buffer = buffer;
     node.connect(this.gain);
