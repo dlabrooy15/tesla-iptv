@@ -94,6 +94,21 @@ about 8 seconds, retries once as `{relay}/?u=<encoded stream url>`. The player
 remembers that channel for the rest of the browser session and shows **via relay**.
 The same fallback applies to canvas, native video, and the WASM beta.
 
+### Movies and TV shows
+
+With an Xtream login, the list gains **Live TV**, **Movies**, and **TV Shows**.
+Categories load first. Opening a category fetches only that category
+(`get_vod_streams` or `get_series` with `category_id`). Episodes come from
+`get_series_info`. Adult, XXX, 18+, 4K, and UHD categories are hidden. Only
+MP4 and M4V titles are shown; mkv, avi, mpg, and flv are not. An opened
+category with nothing playable says so.
+
+Movie and episode files always play through the stream relay, because the
+panel redirects them to plain HTTP. Native playback uses the video element,
+including canvas in-motion mode, with a seek bar. Resume position is saved per
+title. When WASM beta is on, the movie player demuxes the MP4 in libav using
+Range reads so it can start and seek without downloading the whole file.
+
 ## Default channel list
 
 The app ships with a bundled default playlist (`public/channels.m3u`) of

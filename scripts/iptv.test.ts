@@ -5,11 +5,19 @@ import { once } from "node:events";
 import test from "node:test";
 import {
   base64urlEncode,
+  categoryBlocked,
   channelsFromXtream,
   decodeXtreamToken,
   encodeXtreamToken,
+  episodesFromSeriesInfo,
+  fetchVodTitles,
   fetchXtreamLive,
   parseM3U,
+  playableExtension,
+  readProgress,
+  titlesFromVodStreams,
+  writeProgress,
+  xtreamAssetUrl,
   xtreamLiveUrl,
 } from "../src/iptv.ts";
 
@@ -179,4 +187,82 @@ test("fetchXtreamLive uses only the live player_api actions", async () => {
   } finally {
     server.close();
   }
+});
+
+test("catalog hides adult and 4K categories and non-mp4 movies", () => {
+  assert.equal(categoryBlocked("ADULT XXX"), true);
+  assert.equal(categoryBlocked("18+"), true);
+  assert.equal(categoryBlocked("4K Movies"), true);
+  assert.equal(categoryBlocked("UHD Action"), true);
+  assert.equal(categoryBlocked("Action"), false);
+  assert.equal(playableExtension("MP4"), "mp4");
+  assert.equal(playableExtension(".m4v"), "m4v");
+  assert.equal(playableExtension("mkv"), null);
+  assert.equal(playableExtension("avi"), null);
+  const titles = titlesFromVodStreams([
+    { name: "Playable Feature", stream_id: 4242, stream_icon: "http://img.example/a.jpg", container_extension: "mp4" },
+    { name: "Matroska", stream_id: 99, container_extension: "mkv" },
+    { name: "Avi", stream_id: 100, container_extension: "avi" },
+    { name: "Phone Clip", stream_id: 4243, container_extension: "m4v" },
+  ], demo);
+  assert.deepEqual(titles.map((title) => title.id), ["4242", "4243"]);
+  assert.equal(titles[0].url, "http://panel.example:8080/movie/demo/p%40ss%2Fword/4242.mp4");
+  assert.equal(xtreamAssetUrl(demo, "series", 8801, "mp4"), "http://panel.example:8080/series/demo/p%40ss%2Fword/8801.mp4");
+});
+
+test("series info keeps mp4 episodes in season order", () => {
+  const episodes = episodesFromSeriesInfo({
+    episodes: {
+      "2": [{ id: 20, episode_num: 1, title: "Second", container_extension: "mp4" }],
+      "1": [
+        { id: 11, episode_num: 2, title: "Two", container_extension: "mkv" },
+        { id: 10, episode_num: 1, title: "Pilot", container_extension: "mp4", info: { movie_image: "http://img.example/p.jpg" } },
+      ],
+    },
+  }, demo);
+  assert.deepEqual(episodes.map((episode) => episode.id), ["10", "20"]);
+  assert.equal(episodes[0].detail, "S01E01");
+  assert.equal(episodes[0].poster, "http://img.example/p.jpg");
+  assert.equal(episodes[0].url, "http://panel.example:8080/series/demo/p%40ss%2Fword/10.mp4");
+});
+
+test("movie category fetch asks only for that category", async () => {
+  const seen: string[] = [];
+  const server: Server = createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    seen.push(`${url.searchParams.get("action")}:${url.searchParams.get("category_id")}`);
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify([
+      { name: "Only MP4", stream_id: 555, container_extension: "mp4" },
+      { name: "Skip", stream_id: 556, container_extension: "flv" },
+    ]));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = (server.address() as AddressInfo).port;
+  try {
+    const titles = await fetchVodTitles({ server: `http://127.0.0.1:${port}`, username: "demo", password: "secret" }, "7");
+    assert.equal(titles.length, 1);
+    assert.equal(titles[0].id, "555");
+    assert.deepEqual(seen, ["get_vod_streams:7"]);
+  } finally {
+    server.close();
+  }
+});
+
+test("resume positions are stored per title", () => {
+  const storage = new Map<string, string>();
+  const mem = {
+    get length() { return storage.size; },
+    clear() { storage.clear(); },
+    getItem(key: string) { return storage.get(key) ?? null; },
+    key(index: number) { return [...storage.keys()][index] ?? null; },
+    removeItem(key: string) { storage.delete(key); },
+    setItem(key: string, value: string) { storage.set(key, value); },
+  };
+  assert.equal(readProgress(mem, "vod:1"), 0);
+  writeProgress(mem, "vod:1", 3);
+  assert.equal(readProgress(mem, "vod:1"), 0);
+  writeProgress(mem, "vod:1", 95);
+  assert.equal(readProgress(mem, "vod:1"), 95);
 });

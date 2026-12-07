@@ -4,9 +4,18 @@ import {
   decodeXtreamToken,
   encodeXtreamToken,
   fetchM3U,
+  fetchSeriesCategories,
+  fetchSeriesEpisodes,
+  fetchSeriesTitles,
+  fetchVodCategories,
+  fetchVodTitles,
   fetchXtreamLive,
   groupByGroup,
   parseXtreamConfig,
+  readProgress,
+  writeProgress,
+  type CatalogCategory,
+  type CatalogTitle,
   type Channel,
   type XtreamConfig,
 } from "./iptv";
@@ -29,8 +38,13 @@ const els = {
   title: $<HTMLHeadingElement>("#title"),
   listView: $<HTMLElement>("#list-view"),
   playerView: $<HTMLElement>("#player-view"),
+  mediaTabs: $<HTMLElement>("#media-tabs"),
   search: $<HTMLInputElement>("#search"),
   channels: $<HTMLOListElement>("#channels"),
+  seekRow: $<HTMLElement>("#seek-row"),
+  seek: $<HTMLInputElement>("#seek"),
+  seekNow: $<HTMLElement>("#seek-now"),
+  seekEnd: $<HTMLElement>("#seek-end"),
   status: $<HTMLElement>("#status"),
   count: $<HTMLElement>("#count"),
   video: $<HTMLVideoElement>("#video"),
@@ -88,6 +102,23 @@ let onPlaybackFailure: (message: string) => void = (message) => {
 let wasmActive = false;
 let currentChannel: Channel | null = null;
 let channels: Channel[] = [];
+type Library = "live" | "movies" | "shows";
+type Browse =
+  | { library: "live" }
+  | { library: "movies"; level: "categories"; categories: CatalogCategory[] }
+  | { library: "movies"; level: "titles"; category: CatalogCategory; titles: CatalogTitle[] }
+  | { library: "shows"; level: "categories"; categories: CatalogCategory[] }
+  | { library: "shows"; level: "series"; category: CatalogCategory; series: CatalogTitle[] }
+  | { library: "shows"; level: "episodes"; category: CatalogCategory; show: CatalogTitle; episodes: CatalogTitle[] };
+let library: Library = "live";
+let browse: Browse = { library: "live" };
+let movieCategories: CatalogCategory[] = [];
+let showCategories: CatalogCategory[] = [];
+const seriesCache = new Map<string, CatalogTitle[]>();
+let browseGen = 0;
+let playingFile: { id: string } | null = null;
+let scrubbing = false;
+let lastProgressSave = 0;
 const collapsedGroups = new Set<string>();
 const groupPage = new Map<string, number>();
 
@@ -111,6 +142,7 @@ function showChannels(list: Channel[], note: string): void {
 
 function loadChannels(url: string, note = ""): void {
   setStatus("Loading playlist…");
+  setXtreamChrome(false);
   fetchM3U(url)
     .then((list) => showChannels(list, note))
     .catch((err) => {
@@ -124,13 +156,272 @@ function loadChannels(url: string, note = ""): void {
 function loadXtream(config: XtreamConfig, note = ""): void {
   setStatus("Loading Xtream live channels…");
   fetchXtreamLive(config)
-    .then((list) => showChannels(list, note))
+    .then((list) => {
+      library = "live";
+      browse = { library: "live" };
+      showChannels(list, note);
+      setXtreamChrome(true);
+    })
     .catch((err) => {
       channels = [];
       resetGroupsFor([]);
       renderList("");
       setStatus(`Could not load Xtream: ${err instanceof Error ? err.message : String(err)}`);
     });
+}
+
+function setXtreamChrome(on: boolean): void {
+  els.mediaTabs.hidden = !on;
+  for (const tab of els.mediaTabs.querySelectorAll<HTMLButtonElement>(".tab")) {
+    tab.classList.toggle("is-on", tab.dataset.library === library);
+  }
+  if (!on) {
+    library = "live";
+    browse = { library: "live" };
+    els.search.placeholder = "Search channels";
+  }
+}
+
+function formatClock(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const whole = Math.floor(seconds);
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor((whole % 3600) / 60);
+  const remain = whole % 60;
+  const sec = String(remain).padStart(2, "0");
+  if (hours) return `${hours}:${String(minutes).padStart(2, "0")}:${sec}`;
+  return `${minutes}:${sec}`;
+}
+
+function posterSrc(url: string | undefined): string | undefined {
+  return relayLogo(readRelayBase(localStorage), url);
+}
+
+function browseCanBack(): boolean {
+  return browse.library !== "live" && browse.level !== "categories";
+}
+
+function updateBack(): void {
+  const inPlayer = !els.playerView.hidden;
+  els.back.hidden = !(inPlayer || browseCanBack());
+}
+
+function savePlayingProgress(): void {
+  if (!playingFile) return;
+  const seconds = wasmActive ? wasmPlayer.currentTime : els.video.currentTime;
+  const duration = wasmActive ? wasmPlayer.duration : els.video.duration;
+  if (Number.isFinite(duration) && duration > 0 && seconds > duration - 15) return;
+  writeProgress(localStorage, playingFile.id, seconds);
+}
+
+function setSeekVisible(on: boolean): void {
+  els.seekRow.hidden = !on;
+  if (!on) {
+    els.seek.value = "0";
+    els.seekNow.textContent = "0:00";
+    els.seekEnd.textContent = "0:00";
+  }
+}
+
+function paintSeek(current: number, duration: number): void {
+  if (scrubbing) return;
+  els.seekNow.textContent = formatClock(current);
+  els.seekEnd.textContent = formatClock(duration);
+  if (Number.isFinite(duration) && duration > 0) {
+    els.seek.value = String(Math.max(0, Math.min(1000, Math.round((current / duration) * 1000))));
+  }
+}
+
+function filtered<T extends { name: string; nameKey?: string }>(items: T[]): T[] {
+  const q = els.search.value.trim().toLowerCase();
+  if (!q) return items;
+  return items.filter((item) => (item.nameKey ?? item.name.toLowerCase()).includes(q));
+}
+
+function row(name: string, poster: string | undefined, onClick: () => void, detail?: string): HTMLLIElement {
+  const li = document.createElement("li");
+  li.className = "channel";
+  const logo = document.createElement("span");
+  logo.className = "logo";
+  const src = posterSrc(poster);
+  if (src) {
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "";
+    img.loading = "lazy";
+    img.onerror = () => img.remove();
+    logo.append(img);
+  }
+  const label = document.createElement("span");
+  label.className = "name";
+  label.textContent = detail ? `${detail} ${name}` : name;
+  li.append(logo, label);
+  li.addEventListener("click", onClick);
+  return li;
+}
+
+function renderBrowser(): void {
+  const frag = document.createDocumentFragment();
+  let count = 0;
+  let emptyNote = "";
+  if (browse.library === "movies" && browse.level === "categories") {
+    els.search.placeholder = "Search categories";
+    els.title.textContent = "Movies";
+    const categories = filtered(browse.categories.map((cat) => ({ ...cat, nameKey: cat.name.toLowerCase() })));
+    count = categories.length;
+    for (const cat of categories) frag.append(row(cat.name, undefined, () => void openMovieCategory(cat)));
+  } else if (browse.library === "movies" && browse.level === "titles") {
+    els.search.placeholder = "Search this category";
+    els.title.textContent = browse.category.name;
+    const titles = filtered(browse.titles);
+    count = titles.length;
+    if (!browse.titles.length) emptyNote = "No playable titles";
+    for (const title of titles) {
+      frag.append(row(title.name, title.poster, () => playFile(title, `vod:${title.id}`)));
+    }
+  } else if (browse.library === "shows" && browse.level === "categories") {
+    els.search.placeholder = "Search categories";
+    els.title.textContent = "TV Shows";
+    const categories = filtered(browse.categories.map((cat) => ({ ...cat, nameKey: cat.name.toLowerCase() })));
+    count = categories.length;
+    for (const cat of categories) frag.append(row(cat.name, undefined, () => void openShowCategory(cat)));
+  } else if (browse.library === "shows" && browse.level === "series") {
+    els.search.placeholder = "Search shows";
+    els.title.textContent = browse.category.name;
+    const category = browse.category;
+    const series = filtered(browse.series);
+    count = series.length;
+    if (!browse.series.length) emptyNote = "No shows in this category";
+    for (const show of series) frag.append(row(show.name, show.poster, () => void openSeries(category, show)));
+  } else if (browse.library === "shows" && browse.level === "episodes") {
+    els.search.placeholder = "Search episodes";
+    els.title.textContent = browse.show.name;
+    const episodes = filtered(browse.episodes);
+    count = episodes.length;
+    if (!browse.episodes.length) emptyNote = "No playable episodes";
+    for (const episode of episodes) {
+      frag.append(row(episode.name, episode.poster || browse.show.poster, () => playFile(episode, `ep:${episode.id}`)));
+    }
+  }
+  if (emptyNote) {
+    const note = document.createElement("li");
+    note.className = "empty-note";
+    note.textContent = emptyNote;
+    frag.append(note);
+  }
+  els.channels.replaceChildren(frag);
+  els.count.textContent = count ? String(count) : "";
+  updateBack();
+}
+
+async function openMovieCategory(category: CatalogCategory): Promise<void> {
+  const config = readXtream();
+  if (!config) return;
+  const gen = ++browseGen;
+  setStatus("Loading titles…");
+  els.title.textContent = category.name;
+  try {
+    const titles = await fetchVodTitles(config, category.id);
+    if (gen !== browseGen) return;
+    browse = { library: "movies", level: "titles", category, titles };
+    renderBrowser();
+    setStatus(titles.length ? `${titles.length} playable titles` : "No playable titles");
+  } catch (err) {
+    if (gen !== browseGen) return;
+    setStatus(`Could not load movies: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function openShowCategory(category: CatalogCategory): Promise<void> {
+  const config = readXtream();
+  if (!config) return;
+  const gen = ++browseGen;
+  setStatus("Loading shows…");
+  try {
+    const series = await fetchSeriesTitles(config, category.id);
+    if (gen !== browseGen) return;
+    seriesCache.set(category.id, series);
+    browse = { library: "shows", level: "series", category, series };
+    renderBrowser();
+    setStatus(series.length ? `${series.length} shows` : "No shows in this category");
+  } catch (err) {
+    if (gen !== browseGen) return;
+    setStatus(`Could not load shows: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function openSeries(category: CatalogCategory, show: CatalogTitle): Promise<void> {
+  const config = readXtream();
+  if (!config) return;
+  const gen = ++browseGen;
+  setStatus("Loading episodes…");
+  try {
+    const episodes = await fetchSeriesEpisodes(config, show.id);
+    if (gen !== browseGen) return;
+    browse = { library: "shows", level: "episodes", category, show, episodes };
+    renderBrowser();
+    setStatus(episodes.length ? `${episodes.length} playable episodes` : "No playable episodes");
+  } catch (err) {
+    if (gen !== browseGen) return;
+    setStatus(`Could not load episodes: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function selectLibrary(next: Library): Promise<void> {
+  if (next === library && (next === "live" || (browse.library === next && browse.level === "categories"))) {
+    return;
+  }
+  browseGen++;
+  library = next;
+  els.search.value = "";
+  setXtreamChrome(true);
+  if (!els.playerView.hidden) showList();
+  if (next === "live") {
+    browse = { library: "live" };
+    els.search.placeholder = "Search channels";
+    els.title.textContent = "Tesla IPTV";
+    renderList("");
+    updateBack();
+    return;
+  }
+  const config = readXtream();
+  if (!config) return;
+  setStatus(next === "movies" ? "Loading movie categories…" : "Loading show categories…");
+  try {
+    const categories = next === "movies" ? await fetchVodCategories(config) : await fetchSeriesCategories(config);
+    if (library !== next) return;
+    if (next === "movies") movieCategories = categories;
+    else showCategories = categories;
+    browse = { library: next, level: "categories", categories };
+    renderBrowser();
+    setStatus(categories.length ? `${categories.length} categories` : "No categories");
+  } catch (err) {
+    setStatus(`Could not load categories: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function popBrowse(): void {
+  browseGen++;
+  els.search.value = "";
+  if (browse.library === "movies" && browse.level === "titles") {
+    browse = { library: "movies", level: "categories", categories: movieCategories };
+    renderBrowser();
+    setStatus(movieCategories.length ? `${movieCategories.length} categories` : "");
+    return;
+  }
+  if (browse.library === "shows" && browse.level === "episodes") {
+    const category = browse.category;
+    const series = seriesCache.get(category.id) || [];
+    browse = { library: "shows", level: "series", category, series };
+    renderBrowser();
+    setStatus("");
+    return;
+  }
+  if (browse.library === "shows" && browse.level === "series") {
+    browse = { library: "shows", level: "categories", categories: showCategories };
+    renderBrowser();
+    setStatus(showCategories.length ? `${showCategories.length} categories` : "");
+  }
 }
 
 function channelItem(ch: Channel): HTMLLIElement {
@@ -275,6 +566,8 @@ function startChannel(ch: Channel, forceRelay = false): void {
   const gen = ++playGen;
   window.clearTimeout(stallTimer);
   mediaStarted = false;
+  playingFile = null;
+  setSeekVisible(false);
 
   const base = readRelayBase(localStorage);
   const viaRelay = !!base && (forceRelay || relayNeeded(sessionStorage, ch.url));
@@ -324,6 +617,57 @@ function startChannel(ch: Channel, forceRelay = false): void {
   }
 }
 
+function playFile(title: CatalogTitle, progressId: string): void {
+  const base = readRelayBase(localStorage);
+  if (!base) {
+    setStatus("Set a stream relay in Settings to play movies and episodes.");
+    return;
+  }
+  if (!title.url) return;
+  const gen = ++playGen;
+  window.clearTimeout(stallTimer);
+  mediaStarted = false;
+  currentChannel = null;
+  playingFile = { id: progressId };
+  const resume = readProgress(localStorage, progressId);
+  const url = relayedUrl(base, title.url);
+  setRelayTag(true);
+  setSeekVisible(true);
+  els.title.textContent = title.name;
+  els.channelName.textContent = title.name;
+  els.channelSub.textContent = title.detail || "movie";
+  els.listView.hidden = true;
+  els.playerView.hidden = false;
+  updateBack();
+
+  const fail = (message: string): void => {
+    if (gen !== playGen) return;
+    setStatus(`Playback error: ${message}`);
+    if (wasmActive) els.channelSub.textContent = `WASM error · ${message}`;
+  };
+  onPlaybackFailure = fail;
+
+  const useWasm = localStorage.getItem(LS_WASM) === "1";
+  if (useWasm) {
+    wasmPlayer.setMuted(player.muted);
+    player.stop();
+    setWasmUi(true);
+    els.channelSub.textContent = "WASM beta · via relay";
+    updateMuteUI();
+    void wasmPlayer.loadMp4(url, resume).catch((err) => {
+      if (gen !== playGen) return;
+      fail(err instanceof Error ? err.message : String(err));
+    });
+  } else {
+    wasmPlayer.stop();
+    setWasmUi(false);
+    applyLegacyMode();
+    player.loadFile(url, resume);
+    updateMuteUI();
+  }
+  updatePlayUI();
+}
+
 function showPlayer(ch: Channel): void {
   currentChannel = ch;
   els.title.textContent = ch.name;
@@ -336,17 +680,25 @@ function showPlayer(ch: Channel): void {
 }
 
 function showList(): void {
+  savePlayingProgress();
   playGen++;
   window.clearTimeout(stallTimer);
   setRelayTag(false);
+  setSeekVisible(false);
+  playingFile = null;
   player.stop();
   wasmPlayer.stop();
   currentChannel = null;
   setWasmUi(false);
   els.playerView.hidden = true;
   els.listView.hidden = false;
-  els.back.hidden = true;
-  els.title.textContent = "Tesla IPTV";
+  if (library === "live") {
+    els.title.textContent = "Tesla IPTV";
+    els.search.placeholder = "Search channels";
+  } else {
+    renderBrowser();
+  }
+  updateBack();
 }
 
 const ICON_PLAY = "M8 5v14l11-7z";
@@ -364,9 +716,24 @@ function updateMuteUI(): void {
 }
 
 // --- wiring ---
-els.search.addEventListener("input", () => renderList(els.search.value));
+els.search.addEventListener("input", () => {
+  if (library === "live") renderList(els.search.value);
+  else renderBrowser();
+});
 
-els.back.addEventListener("click", showList);
+els.mediaTabs.addEventListener("click", (event) => {
+  const tab = (event.target as HTMLElement).closest<HTMLButtonElement>(".tab");
+  const next = tab?.dataset.library;
+  if (next === "live" || next === "movies" || next === "shows") void selectLibrary(next);
+});
+
+els.back.addEventListener("click", () => {
+  if (!els.playerView.hidden) {
+    showList();
+    return;
+  }
+  popBrowse();
+});
 
 els.bigPlay.addEventListener("click", () => {
   if (wasmActive) wasmPlayer.play();
@@ -410,6 +777,19 @@ els.fullscreen.addEventListener("click", () => {
 });
 
 els.video.addEventListener("play", updatePlayUI);
+els.video.addEventListener("loadedmetadata", () => {
+  if (!playingFile || wasmActive) return;
+  paintSeek(els.video.currentTime, els.video.duration);
+});
+els.video.addEventListener("timeupdate", () => {
+  if (!playingFile || wasmActive) return;
+  paintSeek(els.video.currentTime, els.video.duration);
+  const now = performance.now();
+  if (now - lastProgressSave > 5000) {
+    lastProgressSave = now;
+    savePlayingProgress();
+  }
+});
 els.video.addEventListener("playing", markMedia);
 els.video.addEventListener("loadeddata", () => {
   if (els.video.videoWidth > 0 || els.video.readyState >= 2) markMedia();
@@ -423,6 +803,35 @@ window.addEventListener("player:error", (e) => {
 });
 
 window.addEventListener("wasm:media", markMedia);
+window.addEventListener("wasm:progress", (event) => {
+  if (!playingFile || !wasmActive) return;
+  const detail = (event as CustomEvent).detail as { current?: number; duration?: number } | undefined;
+  const current = detail?.current ?? 0;
+  const duration = detail?.duration ?? 0;
+  paintSeek(current, duration);
+  const now = performance.now();
+  if (now - lastProgressSave > 5000) {
+    lastProgressSave = now;
+    savePlayingProgress();
+  }
+});
+
+els.seek.addEventListener("pointerdown", () => {
+  scrubbing = true;
+});
+els.seek.addEventListener("pointerup", () => {
+  scrubbing = false;
+});
+els.seek.addEventListener("change", () => {
+  scrubbing = false;
+  const duration = wasmActive ? wasmPlayer.duration : els.video.duration;
+  if (!Number.isFinite(duration) || duration <= 0) return;
+  const target = (Number(els.seek.value) / 1000) * duration;
+  if (wasmActive) wasmPlayer.seek(target);
+  else els.video.currentTime = target;
+  paintSeek(target, duration);
+  savePlayingProgress();
+});
 
 window.addEventListener("wasm:status", (e) => {
   const detail = (e as CustomEvent).detail as { message?: string; frames?: number } | undefined;

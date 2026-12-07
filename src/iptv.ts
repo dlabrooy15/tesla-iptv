@@ -181,14 +181,192 @@ export function decodeXtreamToken(token: string): XtreamConfig | null {
   }
 }
 
-export function xtreamApiUrl(config: XtreamConfig, action: string): string {
+export function xtreamApiUrl(config: XtreamConfig, action: string, extra?: Record<string, string>): string {
   const base = normalizeServer(config.server);
   const q = new URLSearchParams({
     username: config.username,
     password: config.password,
     action,
+    ...extra,
   });
   return `${base}/player_api.php?${q.toString()}`;
+}
+
+/** Movie or episode file. There is no HLS rendition; the panel 302s to plain HTTP. */
+export function xtreamAssetUrl(
+  config: XtreamConfig,
+  kind: "movie" | "series",
+  id: string | number,
+  extension: string,
+): string {
+  const base = normalizeServer(config.server);
+  const ext = extension.replace(/^\./, "").toLowerCase();
+  return `${base}/${kind}/${encodeURIComponent(config.username)}/${encodeURIComponent(config.password)}/${encodeURIComponent(String(id))}.${ext}`;
+}
+
+export interface CatalogCategory {
+  id: string;
+  name: string;
+}
+
+export interface CatalogTitle {
+  id: string;
+  name: string;
+  nameKey: string;
+  poster?: string;
+  url: string;
+  extension: string;
+  /** Season/episode label for TV, empty for movies. */
+  detail?: string;
+}
+
+/** Dexter's library filter: no adult categories and no 4K/UHD categories. */
+export function categoryBlocked(name: string): boolean {
+  return /adult|\bxxx\b|porn|erotic|18\s*\+|\b4k\b|\buhd\b|2160\s*p/i.test(name);
+}
+
+/** Browser playback is MP4/M4V only. mkv, avi, mpg, and flv stay hidden. */
+export function playableExtension(extension: unknown): string | null {
+  const ext = String(extension ?? "").trim().toLowerCase().replace(/^\./, "");
+  if (ext === "mp4" || ext === "m4v") return ext;
+  return null;
+}
+
+function categoryRows(value: unknown): CatalogCategory[] {
+  if (!Array.isArray(value)) return [];
+  const out: CatalogCategory[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    if (row.category_id == null || row.category_id === "") continue;
+    const name = typeof row.category_name === "string" ? row.category_name.trim() : "";
+    if (!name || categoryBlocked(name)) continue;
+    out.push({ id: String(row.category_id), name });
+  }
+  return out;
+}
+
+function posterOf(row: Record<string, unknown>): string | undefined {
+  const info = row.info && typeof row.info === "object" ? row.info as Record<string, unknown> : null;
+  const candidates = [row.stream_icon, row.cover, info?.movie_image, info?.cover];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  return undefined;
+}
+
+export function titlesFromVodStreams(streams: unknown, config: XtreamConfig): CatalogTitle[] {
+  if (!Array.isArray(streams)) throw new Error("Unexpected Xtream movie list");
+  const out: CatalogTitle[] = [];
+  for (const item of streams) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const ext = playableExtension(row.container_extension);
+    if (!ext || row.stream_id == null || row.stream_id === "") continue;
+    const id = String(row.stream_id);
+    const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : `Movie ${id}`;
+    out.push({
+      id,
+      name,
+      nameKey: name.toLowerCase(),
+      poster: posterOf(row),
+      url: xtreamAssetUrl(config, "movie", id, ext),
+      extension: ext,
+    });
+  }
+  return out;
+}
+
+export function titlesFromSeriesList(series: unknown): CatalogTitle[] {
+  if (!Array.isArray(series)) throw new Error("Unexpected Xtream series list");
+  const out: CatalogTitle[] = [];
+  for (const item of series) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const rawId = row.series_id ?? row.stream_id ?? row.id;
+    if (rawId == null || rawId === "") continue;
+    const id = String(rawId);
+    const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : `Series ${id}`;
+    out.push({
+      id,
+      name,
+      nameKey: name.toLowerCase(),
+      poster: posterOf(row),
+      url: "",
+      extension: "",
+    });
+  }
+  return out;
+}
+
+export function episodesFromSeriesInfo(info: unknown, config: XtreamConfig): CatalogTitle[] {
+  if (!info || typeof info !== "object") return [];
+  const episodes = (info as { episodes?: unknown }).episodes;
+  if (!episodes || typeof episodes !== "object" || Array.isArray(episodes)) return [];
+  const out: CatalogTitle[] = [];
+  for (const [seasonKey, rows] of Object.entries(episodes as Record<string, unknown>)) {
+    if (!Array.isArray(rows)) continue;
+    const season = Number(seasonKey) || 0;
+    for (const item of rows) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const ext = playableExtension(row.container_extension);
+      const rawId = row.id ?? row.stream_id;
+      if (!ext || rawId == null || rawId === "") continue;
+      const id = String(rawId);
+      const episode = Number(row.episode_num ?? row.episode ?? 0) || 0;
+      const title = typeof row.title === "string" && row.title.trim() ? row.title.trim() : `Episode ${episode || out.length + 1}`;
+      const detail = `S${String(season).padStart(2, "0")}E${String(episode || 0).padStart(2, "0")}`;
+      const name = `${detail} ${title}`;
+      out.push({
+        id,
+        name,
+        nameKey: name.toLowerCase(),
+        poster: posterOf(row),
+        url: xtreamAssetUrl(config, "series", id, ext),
+        extension: ext,
+        detail,
+      });
+    }
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  return out;
+}
+
+const PROGRESS_KEY = "tesla-iptv.progress";
+const PROGRESS_LIMIT = 200;
+
+export function readProgress(storage: Storage, id: string): number {
+  try {
+    const parsed = JSON.parse(storage.getItem(PROGRESS_KEY) || "{}") as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return 0;
+    const value = (parsed as Record<string, unknown>)[id];
+    return typeof value === "number" && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function writeProgress(storage: Storage, id: string, seconds: number): void {
+  if (!id || !Number.isFinite(seconds) || seconds < 5) return;
+  let parsed: Record<string, number> = {};
+  try {
+    const raw = JSON.parse(storage.getItem(PROGRESS_KEY) || "{}") as unknown;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof value === "number" && value > 0) parsed[key] = value;
+      }
+    }
+  } catch {
+    parsed = {};
+  }
+  delete parsed[id];
+  parsed[id] = Math.floor(seconds);
+  const keys = Object.keys(parsed);
+  if (keys.length > PROGRESS_LIMIT) {
+    for (const key of keys.slice(0, keys.length - PROGRESS_LIMIT)) delete parsed[key];
+  }
+  storage.setItem(PROGRESS_KEY, JSON.stringify(parsed));
 }
 
 /** Live HLS playlist. Xtream's raw `.ts` URL plays as a black screen in this app. */
@@ -247,6 +425,38 @@ async function readJson(url: string): Promise<unknown> {
   const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) throw new Error(`HTTP ${res.status} from Xtream API`);
   return res.json();
+}
+
+async function fetchXtreamAction(config: XtreamConfig, action: string, extra?: Record<string, string>): Promise<unknown> {
+  const payload = await readJson(xtreamApiUrl(config, action, extra));
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const info = (payload as { user_info?: { auth?: number } }).user_info;
+    if (info && info.auth === 0) throw new Error("Xtream login failed");
+  }
+  return payload;
+}
+
+export async function fetchVodCategories(config: XtreamConfig): Promise<CatalogCategory[]> {
+  return categoryRows(await fetchXtreamAction(config, "get_vod_categories"));
+}
+
+export async function fetchVodTitles(config: XtreamConfig, categoryId: string): Promise<CatalogTitle[]> {
+  const payload = await fetchXtreamAction(config, "get_vod_streams", { category_id: categoryId });
+  return titlesFromVodStreams(payload, config);
+}
+
+export async function fetchSeriesCategories(config: XtreamConfig): Promise<CatalogCategory[]> {
+  return categoryRows(await fetchXtreamAction(config, "get_series_categories"));
+}
+
+export async function fetchSeriesTitles(config: XtreamConfig, categoryId: string): Promise<CatalogTitle[]> {
+  const payload = await fetchXtreamAction(config, "get_series", { category_id: categoryId });
+  return titlesFromSeriesList(payload);
+}
+
+export async function fetchSeriesEpisodes(config: XtreamConfig, seriesId: string): Promise<CatalogTitle[]> {
+  const payload = await fetchXtreamAction(config, "get_series_info", { series_id: seriesId });
+  return episodesFromSeriesInfo(payload, config);
 }
 
 export async function fetchXtreamLive(config: XtreamConfig): Promise<Channel[]> {

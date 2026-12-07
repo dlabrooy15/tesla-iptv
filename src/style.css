@@ -71,6 +71,27 @@ html, body {
 }
 #list-view[hidden] { display: none; }
 
+#media-tabs {
+  display: flex;
+  gap: 8px;
+  padding: 12px 18px 0;
+}
+#media-tabs[hidden] { display: none; }
+.tab {
+  flex: 1;
+  padding: 10px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 14px;
+  cursor: pointer;
+}
+.tab.is-on {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
 #list-head {
   display: flex;
   align-items: center;
@@ -164,6 +185,30 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.empty-note {
+  padding: 22px 12px;
+  color: var(--muted);
+  font-size: 16px;
+}
+
+#seek-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 18px 0;
+  background: var(--panel);
+}
+#seek-row[hidden] { display: none; }
+#seek {
+  flex: 1;
+  accent-color: var(--accent);
+  height: 28px;
+}
+#seek-now, #seek-end {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  min-width: 42px;
 }
 
 #status {

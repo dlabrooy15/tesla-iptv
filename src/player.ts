@@ -106,6 +106,32 @@ export class Player {
     this.setMode(this.mode);
   }
 
+  /** Progressive MP4/M4V. The URL is already relayed; do not run it through hls.js. */
+  loadFile(url: string, startSec = 0): void {
+    this.stop();
+    this.alive = true;
+    this.lastUrl = url;
+    const v = this.video;
+    const start = () => {
+      if (!this.alive) return;
+      if (startSec > 1 && Number.isFinite(v.duration) && startSec < v.duration - 2) {
+        try {
+          v.currentTime = startSec;
+        } catch {
+          // The browser can reject a seek before the media is seekable.
+        }
+      }
+      void v.play().catch(() => {
+        v.muted = true;
+        void v.play().catch(() => {});
+      });
+    };
+    v.onerror = () => this.fail({ message: "video load failed" });
+    v.onloadedmetadata = start;
+    v.src = url;
+    this.setMode(this.mode);
+  }
+
   setMode(mode: RenderMode): void {
     this.mode = mode;
     this.video.classList.toggle("offscreen", mode === "canvas");

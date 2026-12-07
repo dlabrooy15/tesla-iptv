@@ -1248,6 +1248,26 @@ export class WasmHlsPlayer {
   private audio: NativeAacAudio | null = null;
   private abortController: AbortController | null = null;
   private wakeDecode: (() => void) | null = null;
+  private mediaDuration = 0;
+  private mediaTime = 0;
+  private seekSeconds: number | null = null;
+
+  get duration(): number {
+    return this.mediaDuration;
+  }
+
+  get currentTime(): number {
+    return this.mediaTime;
+  }
+
+  /** Ask the MP4 demuxer to jump. Ignored until a file is open. */
+  seek(seconds: number): void {
+    if (!Number.isFinite(seconds) || seconds < 0) return;
+    this.seekSeconds = seconds;
+    this.mediaTime = seconds;
+    this.isPaused = false;
+    this.wakeDecode?.();
+  }
 
   constructor(private canvas: HTMLCanvasElement) {}
 
@@ -1973,4 +1993,200 @@ export class WasmHlsPlayer {
       if (result === libav.AVERROR_EOF) demuxEof = true;
     }
   }
+
+  /**
+   * Play a progressive MP4 through random-access Range reads. The H.264 build
+   * includes the mp4 demuxer; block reads let libav pull the moov atom wherever
+   * it sits and seek without downloading the whole file.
+   */
+  async loadMp4(url: string, startAt = 0): Promise<void> {
+    this.stop();
+    const generation = this.generation;
+    const abortController = new AbortController();
+    this.abortController = abortController;
+    const { signal } = abortController;
+    this.mediaDuration = 0;
+    this.mediaTime = 0;
+    this.seekSeconds = startAt > 1 ? startAt : null;
+
+    this.audio = new NativeAacAudio(this.isMuted);
+    emitStatus({ message: "WASM beta: opening movie…" });
+    await loadLibAV();
+    if (generation !== this.generation) return;
+
+    const factory = window.LibAV?.LibAV;
+    if (!factory) throw new Error("libav.js loaded without LibAV factory");
+    this.renderer ??= new YuvRenderer(this.canvas);
+    const libav = await factory();
+    if (generation !== this.generation) {
+      libav.terminate?.();
+      return;
+    }
+    this.libav = libav;
+
+    const fileSize = await movieByteLength(url, signal);
+    if (generation !== this.generation || signal.aborted) return;
+    const readerName = `wasm-mp4-${generation}.mp4`;
+    libav.onblockread = async (name: string, pos: number, len: number) => {
+      if (name !== readerName || signal.aborted) return;
+      const length = Math.max(1, Number(len) || 65536);
+      const end = Math.min(fileSize - 1, pos + length - 1);
+      const response = await fetch(url, {
+        headers: { Range: `bytes=${pos}-${end}` },
+        cache: "no-store",
+        signal,
+      });
+      if (!response.ok && response.status !== 206) throw new Error(`movie HTTP ${response.status}`);
+      const data = new Uint8Array(await response.arrayBuffer());
+      await libav.ff_block_reader_dev_send(name, pos, data);
+    };
+    await libav.mkblockreaderdev(readerName, fileSize);
+    if (generation !== this.generation || signal.aborted) return;
+
+    emitStatus({ message: `WASM beta: demuxing MP4 · ${(fileSize / 1024 / 1024).toFixed(0)} MiB` });
+    const [formatContext, streams] = await libav.ff_init_demuxer_file(readerName);
+    if (generation !== this.generation) return;
+
+    const videoType = typeof libav.AVMEDIA_TYPE_VIDEO === "number" ? libav.AVMEDIA_TYPE_VIDEO : 0;
+    const videoIndex = streams.findIndex((candidate: any) => Number(candidate.codec_type) === videoType);
+    if (videoIndex < 0) throw new Error("No video stream in movie");
+    const stream = streams[videoIndex];
+    const audioType = typeof libav.AVMEDIA_TYPE_AUDIO === "number" ? libav.AVMEDIA_TYPE_AUDIO : 1;
+    const audioIndex = streams.findIndex((candidate: any) => Number(candidate.codec_type) === audioType);
+    const audioStream = audioIndex >= 0 ? streams[audioIndex] : null;
+    if (this.audio && audioStream) {
+      try {
+        const [codecName, audioCodecpar] = await Promise.all([
+          libav.avcodec_get_name(audioStream.codec_id),
+          libav.ff_copyout_codecpar(audioStream.codecpar),
+        ]);
+        await this.audio.prepare(codecName, audioCodecpar, "mp4");
+      } catch (error) {
+        this.audio.disable(`native audio setup failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else {
+      this.audio?.disable("no audio track");
+    }
+
+    const tbNum = stream.time_base_num || 1;
+    const tbDen = stream.time_base_den || 1;
+    // libav.js already converts AVStream.duration into seconds.
+    const streamSeconds = Number(stream.duration);
+    const durationTicks = Number(stream.duration_time_base);
+    this.mediaDuration = Number.isFinite(streamSeconds) && streamSeconds > 0.05
+      ? streamSeconds
+      : (Number.isFinite(durationTicks) && durationTicks > 0 ? durationTicks * tbNum / tbDen : 0);
+
+    const [, codecContext, packet, frame] = await libav.ff_init_decoder(stream.codec_id, {
+      codecpar: stream.codecpar,
+      time_base: [tbNum, tbDen],
+    });
+
+    const queue: Array<{ frame: any; mediaSeconds: number | null }> = [];
+    let anchorMedia: number | null = null;
+    let anchorWall = 0;
+    let presented = false;
+    let demuxEof = false;
+    let lastProgressAt = 0;
+
+    const applySeek = async (): Promise<void> => {
+      if (this.seekSeconds === null) return;
+      const target = this.seekSeconds;
+      this.seekSeconds = null;
+      const ts = Math.round(target * tbDen / tbNum);
+      const flags = typeof libav.AVSEEK_FLAG_BACKWARD === "number" ? libav.AVSEEK_FLAG_BACKWARD : 1;
+      await libav.av_seek_frame(formatContext, videoIndex, ts, flags);
+      await libav.avcodec_flush_buffers(codecContext);
+      queue.length = 0;
+      anchorMedia = null;
+      this.mediaTime = target;
+    };
+
+    const present = (now: number) => {
+      if (generation !== this.generation) return;
+      if (!this.isPaused && queue.length) {
+        const head = queue[0];
+        const media = head.mediaSeconds;
+        if (anchorMedia === null || media === null) {
+          anchorMedia = media ?? 0;
+          anchorWall = now;
+        }
+        const due = anchorWall + ((media ?? anchorMedia) - anchorMedia) * 1000;
+        if (now + 12 >= due) {
+          queue.shift();
+          this.renderer?.render(head.frame);
+          if (media !== null) this.mediaTime = media;
+          if (!presented) {
+            presented = true;
+            window.dispatchEvent(new CustomEvent("wasm:media"));
+          }
+        }
+      }
+      if (now - lastProgressAt > 250) {
+        lastProgressAt = now;
+        window.dispatchEvent(new CustomEvent("wasm:progress", {
+          detail: { current: this.mediaTime, duration: this.mediaDuration },
+        }));
+      }
+      if (generation === this.generation) requestAnimationFrame(present);
+    };
+    requestAnimationFrame(present);
+
+    while (generation === this.generation && !signal.aborted) {
+      if (this.isPaused && this.seekSeconds === null) {
+        await sleep(40, signal);
+        continue;
+      }
+      if (this.seekSeconds !== null) {
+        try {
+          await applySeek();
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          emitStatus({ message: `WASM seek failed: ${message}` });
+        }
+        continue;
+      }
+      if (queue.length >= 8) {
+        await sleep(20, signal);
+        continue;
+      }
+      const [result, packets] = await libav.ff_read_frame_multi(formatContext, packet, { limit: 256 * 1024 });
+      if (generation !== this.generation) break;
+      if (audioStream && this.audio) {
+        try {
+          await this.audio.pushPackets(packets[audioIndex] || [], audioStream, libav);
+        } catch (error) {
+          this.audio.disable(`native audio failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      const videoPackets = packets[videoIndex] || [];
+      if (videoPackets.length) {
+        const frames = await libav.ff_decode_multi(codecContext, packet, frame, videoPackets, {
+          copyoutFrame: "video",
+        });
+        for (const decoded of frames) {
+          const pts = frameTimestamp(libav, decoded);
+          const mediaSeconds = pts !== null && tbDen ? pts * tbNum / tbDen : null;
+          queue.push({ frame: decoded, mediaSeconds });
+        }
+      }
+      if (result === libav.AVERROR_EOF && !videoPackets.length) {
+        emitStatus({ message: "WASM beta: movie ended" });
+        break;
+      }
+    }
+  }
+}
+
+async function movieByteLength(url: string, signal: AbortSignal): Promise<number> {
+  const response = await fetch(url, {
+    headers: { Range: "bytes=0-0" },
+    cache: "no-store",
+    signal,
+  });
+  const total = Number((response.headers.get("content-range") || "").split("/")[1]);
+  if (Number.isFinite(total) && total > 0) return total;
+  const length = Number(response.headers.get("content-length"));
+  if (response.ok && Number.isFinite(length) && length > 1) return length;
+  throw new Error("relay did not report the movie size");
 }
