@@ -2320,7 +2320,7 @@ export class WasmHlsPlayer {
           );
           for (const sample of samples) {
             const pts = frameTimestamp(libav, sample);
-            const media = pts === null ? null : pts * (audioStream.time_base_num || 1) / (audioStream.time_base_den || 1);
+            const media = pts === null ? null : pts * (sample.time_base_num || audioStream.time_base_num || 1) / (sample.time_base_den || audioStream.time_base_den || 1);
             this.pcm.push(sample, media);
           }
         } catch (error) {
