@@ -1279,12 +1279,14 @@ export class WasmHlsPlayer {
   play(): void {
     this.isPaused = false;
     this.audio?.resume();
+    this.pcm?.resume();
     this.wakeDecode?.();
   }
 
   pause(): void {
     this.isPaused = true;
     this.audio?.suspend();
+    this.pcm?.suspend();
   }
 
   toggle(): void {
@@ -2031,18 +2033,37 @@ export class WasmHlsPlayer {
     const fileSize = await movieByteLength(url, signal);
     if (generation !== this.generation || signal.aborted) return;
     const readerName = `wasm-mp4-${generation}.mp4`;
+    // Coalesce libav's small random reads into bounded 2 MiB HTTP ranges.
+    // Keep the next range in flight while the demuxer consumes the current one.
+    const chunkSize = 2 * 1024 * 1024;
+    const chunks = new Map<number, Promise<Uint8Array>>();
+    const getChunk = (offset: number): Promise<Uint8Array> => {
+      let pending = chunks.get(offset);
+      if (!pending) {
+        pending = (async () => {
+          const end = Math.min(fileSize - 1, offset + chunkSize - 1);
+          const response = await fetch(url, {
+            headers: { Range: `bytes=${offset}-${end}` }, cache: "no-store", signal,
+          });
+          if (response.status !== 206) {
+            await response.body?.cancel();
+            throw new Error(`movie Range request returned HTTP ${response.status}, expected 206`);
+          }
+          return new Uint8Array(await response.arrayBuffer());
+        })();
+        chunks.set(offset, pending);
+        void pending.catch(() => chunks.delete(offset));
+        while (chunks.size > 4) chunks.delete(chunks.keys().next().value!);
+      }
+      return pending;
+    };
     libav.onblockread = async (name: string, pos: number, len: number) => {
       if (name !== readerName || signal.aborted) return;
+      const offset = Math.floor(pos / chunkSize) * chunkSize;
+      const data = await getChunk(offset);
+      if (offset + chunkSize < fileSize) void getChunk(offset + chunkSize).catch(() => {});
       const length = Math.max(1, Number(len) || 65536);
-      const end = Math.min(fileSize - 1, pos + length - 1);
-      const response = await fetch(url, {
-        headers: { Range: `bytes=${pos}-${end}` },
-        cache: "no-store",
-        signal,
-      });
-      if (!response.ok && response.status !== 206) throw new Error(`movie HTTP ${response.status}`);
-      const data = new Uint8Array(await response.arrayBuffer());
-      await libav.ff_block_reader_dev_send(name, pos, data);
+      await libav.ff_block_reader_dev_send(name, pos, data.subarray(pos - offset, pos - offset + length));
     };
     await libav.mkblockreaderdev(readerName, fileSize);
     if (generation !== this.generation || signal.aborted) return;
@@ -2056,10 +2077,21 @@ export class WasmHlsPlayer {
     if (videoIndex < 0) throw new Error("No video stream in movie");
     const stream = streams[videoIndex];
     const audioType = typeof libav.AVMEDIA_TYPE_AUDIO === "number" ? libav.AVMEDIA_TYPE_AUDIO : 1;
-    const audioIndex = streams.findIndex((candidate: any) => Number(candidate.codec_type) === audioType);
+    // Prefer an audio stream we can decode; Matroska often lists TrueHD first
+    // and includes an AC-3 compatibility track after it.
+    let audioIndex = -1;
+    let audioCodec = "";
+    for (let i = 0; i < streams.length; i++) {
+      if (Number(streams[i].codec_type) !== audioType) continue;
+      const name = String(await libav.avcodec_get_name(streams[i].codec_id) || "");
+      if (audioIndex < 0 || ["aac", "mp3", "mp2", "opus", "ac3", "eac3"].includes(name)) {
+        audioIndex = i;
+        audioCodec = name;
+      }
+      if (["aac", "mp3", "mp2", "opus", "ac3", "eac3"].includes(name)) break;
+    }
     const audioStream = audioIndex >= 0 ? streams[audioIndex] : null;
     const videoCodec = String(await libav.avcodec_get_name(stream.codec_id) || "video");
-    const audioCodec = audioStream ? String(await libav.avcodec_get_name(audioStream.codec_id) || "") : "";
     const container = (url.split("?")[0].split(".").pop() || "file").split("/").pop() || "file";
     const hevc = /hevc|h265/i.test(videoCodec);
     const codecLabel = [videoCodec.toUpperCase(), audioCodec ? audioCodec.toUpperCase() : "", container.toUpperCase()]
@@ -2097,8 +2129,12 @@ export class WasmHlsPlayer {
     // libav.js already converts AVStream.duration into seconds.
     const saneDuration = (value: number): number =>
       Number.isFinite(value) && value > 0.05 && value < 48 * 3600 ? value : 0;
+    const durationLow = await libav.AVFormatContext_duration(formatContext);
+    const durationHigh = await libav.AVFormatContext_durationhi(formatContext);
+    const formatDuration = libav.i64tof64(durationLow, durationHigh) / 1_000_000;
     this.mediaDuration = saneDuration(Number(stream.duration))
-      || saneDuration(Number(stream.duration_time_base) * tbNum / tbDen);
+      || saneDuration(Number(stream.duration_time_base) * tbNum / tbDen)
+      || saneDuration(formatDuration);
 
     const [, codecContext, packet, frame] = await libav.ff_init_decoder(stream.codec_id, {
       codecpar: stream.codecpar,
@@ -2111,6 +2147,9 @@ export class WasmHlsPlayer {
     let presented = false;
     let demuxEof = false;
     let lastProgressAt = 0;
+    let displayed = 0;
+    let dropped = 0;
+    let statsStart = performance.now();
 
     const applySeek = async (): Promise<void> => {
       if (this.seekSeconds === null) return;
@@ -2134,6 +2173,11 @@ export class WasmHlsPlayer {
     const present = (now: number) => {
       if (generation !== this.generation) return;
       if (!this.isPaused && queue.length) {
+        while (queue.length > 1 && anchorMedia !== null && queue[1].mediaSeconds !== null &&
+          anchorWall + (queue[1].mediaSeconds! - anchorMedia) * 1000 < now - 40) {
+          queue.shift();
+          dropped++;
+        }
         const head = queue[0];
         const media = head.mediaSeconds;
         if (anchorMedia === null || media === null) {
@@ -2144,6 +2188,7 @@ export class WasmHlsPlayer {
         if (now + 12 >= due) {
           queue.shift();
           this.renderer?.render(head.frame);
+          displayed++;
           if (media !== null) this.mediaTime = media;
           if (!presented) {
             presented = true;
@@ -2153,6 +2198,7 @@ export class WasmHlsPlayer {
       }
       if (now - lastProgressAt > 250) {
         lastProgressAt = now;
+        emitStatus({ message: `${codecLabel} · ${(displayed / Math.max(0.001, (now - statsStart) / 1000)).toFixed(1)} fps · ${dropped} dropped`, frames: displayed, displayFps: displayed / Math.max(0.001, (now - statsStart) / 1000), droppedFrames: dropped });
         window.dispatchEvent(new CustomEvent("wasm:progress", {
           detail: { current: this.mediaTime, duration: this.mediaDuration },
         }));
@@ -2242,6 +2288,10 @@ class PcmOutput {
     void this.context.resume().catch(() => {});
   }
 
+  resume(): void { void this.context?.resume(); }
+
+  suspend(): void { void this.context?.suspend(); }
+
   setMuted(muted: boolean): void {
     if (this.gain) this.gain.gain.value = muted ? 0 : 1;
   }
@@ -2301,6 +2351,10 @@ async function movieByteLength(url: string, signal: AbortSignal): Promise<number
     cache: "no-store",
     signal,
   });
+  if (response.status !== 206) {
+    await response.body?.cancel();
+    throw new Error(`movie Range request returned HTTP ${response.status}, expected 206`);
+  }
   const total = Number((response.headers.get("content-range") || "").split("/")[1]);
   if (Number.isFinite(total) && total > 0) return total;
   const length = Number(response.headers.get("content-length"));
