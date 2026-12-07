@@ -7,8 +7,8 @@
   <link rel="manifest" href="manifest.webmanifest" />
   <title>Tesla IPTV</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
-  <script type="module" crossorigin src="/tesla-iptv/assets/index-D4O6xn61.js"></script>
-  <link rel="stylesheet" crossorigin href="/tesla-iptv/assets/index-Q9jhVYBk.css">
+  <script type="module" crossorigin src="/tesla-iptv/assets/index-C52NRT1Q.js"></script>
+  <link rel="stylesheet" crossorigin href="/tesla-iptv/assets/index-B_jL2QPP.css">
 </head>
 <body>
   <div id="app">
@@ -49,10 +49,7 @@
           </button>
           <div id="now-playing">
             <div id="channel-name"></div>
-            <div id="channel-subline">
-              <span id="channel-sub" class="muted"></span>
-              <span id="relay-tag" class="relay-tag" hidden>via relay</span>
-            </div>
+            <div id="channel-sub" class="muted"></div>
           </div>
           <div id="ctl-right">
             <label id="canvas-toggle" title="Legacy canvas rendering">
@@ -114,14 +111,6 @@
         Wire the car without typing: generate a link here (on your phone), open it once in the
         car's browser. The playlist or Xtream login is saved, and later visits to this site
         reload it.
-      </p>
-      <h3>Stream relay</h3>
-      <label for="relay-url">Relay URL</label>
-      <input id="relay-url" class="sheet-input" type="url" inputmode="url" placeholder="https://tesla-iptv-relay.dexter-ltkrm.workers.dev" autocomplete="off" spellcheck="false" />
-      <p class="muted sheet-note">
-        Some Xtream live URLs redirect to plain HTTP, which this HTTPS page blocks.
-        Playback tries the stream directly, then once through this relay. Clear the
-        field to disable it.
       </p>
       <p id="sheet-error" class="muted" hidden></p>
       <div id="sheet-actions">
