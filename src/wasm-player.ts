@@ -2084,11 +2084,11 @@ export class WasmHlsPlayer {
     for (let i = 0; i < streams.length; i++) {
       if (Number(streams[i].codec_type) !== audioType) continue;
       const name = String(await libav.avcodec_get_name(streams[i].codec_id) || "");
-      if (audioIndex < 0 || ["aac", "mp3", "mp2", "opus", "ac3", "eac3"].includes(name)) {
+      if (audioIndex < 0 || ["aac", "mp3", "mp2", "opus", "ac3", "eac3", "flac"].includes(name)) {
         audioIndex = i;
         audioCodec = name;
       }
-      if (["aac", "mp3", "mp2", "opus", "ac3", "eac3"].includes(name)) break;
+      if (["aac", "mp3", "mp2", "opus", "ac3", "eac3", "flac"].includes(name)) break;
     }
     const audioStream = audioIndex >= 0 ? streams[audioIndex] : null;
     const videoCodec = String(await libav.avcodec_get_name(stream.codec_id) || "video");
@@ -2099,7 +2099,7 @@ export class WasmHlsPlayer {
       .join(" · ") + (hevc ? " · may be slow" : "");
     window.dispatchEvent(new CustomEvent("wasm:codec", { detail: { label: codecLabel, video: videoCodec, audio: audioCodec } }));
     let audioDecoder: { context: any; packet: any; frame: any } | null = null;
-    const libavAudio = ["mp3", "mp2", "opus", "ac3", "eac3"].includes(audioCodec);
+    const libavAudio = ["mp3", "mp2", "opus", "ac3", "eac3", "flac"].includes(audioCodec);
     if (this.audio && audioStream && audioCodec === "aac") {
       try {
         const audioCodecpar = await libav.ff_copyout_codecpar(audioStream.codecpar);
@@ -2270,7 +2270,7 @@ export class WasmHlsPlayer {
   }
 }
 
-/** Schedules libav-decoded PCM (MP3, Opus, AC-3, E-AC-3) on the speaker. */
+/** Schedules libav-decoded PCM through WebAudio. */
 class PcmOutput {
   private context: AudioContext | null = null;
   private gain: GainNode | null = null;
@@ -2318,20 +2318,22 @@ class PcmOutput {
     const channels = frame.channels || (planar ? frame.data.length : 1);
     const rate = frame.sample_rate || 48000;
     const buffer = this.context.createBuffer(channels, samples, rate);
-    const floatPlane = frame.format === 8 || frame.format === 3;
-    const intPlane = frame.format === 6 || frame.format === 1;
+    // FFmpeg AVSampleFormat: packed and planar variants share a sample type.
+    const format = frame.format;
+    const scale = format === 1 || format === 6 ? 32768
+      : format === 2 || format === 7 ? 2147483648 : 1;
     for (let channel = 0; channel < channels; channel++) {
       const out = buffer.getChannelData(channel);
       const source = planar ? frame.data[channel] : frame.data;
       if (!source) continue;
-      if (floatPlane && planar) {
-        out.set(source.subarray ? source.subarray(0, samples) : source);
-      } else if (floatPlane) {
-        for (let i = 0; i < samples; i++) out[i] = source[i * channels + channel];
-      } else if (intPlane && planar) {
-        for (let i = 0; i < samples; i++) out[i] = source[i] / 32768;
-      } else if (intPlane) {
-        for (let i = 0; i < samples; i++) out[i] = source[i * channels + channel] / 32768;
+      for (let i = 0; i < samples; i++) {
+        const value = source[planar ? i : i * channels + channel];
+        // U8 is unsigned; integer formats are signed. Float and double are
+        // already normalized. Unsupported formats fail audibly rather than
+        // silently producing invalid samples.
+        if (format === 0 || format === 5) out[i] = (value - 128) / 128;
+        else if ([1, 2, 3, 4, 6, 7, 8, 9].includes(format ?? -1)) out[i] = value / scale;
+        else throw new Error(`Unsupported PCM sample format ${format}`);
       }
     }
     const node = this.context.createBufferSource();
