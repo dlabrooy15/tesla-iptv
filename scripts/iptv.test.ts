@@ -197,15 +197,16 @@ test("catalog hides adult and 4K categories and non-mp4 movies", () => {
   assert.equal(categoryBlocked("Action"), false);
   assert.equal(playableExtension("MP4"), "mp4");
   assert.equal(playableExtension(".m4v"), "m4v");
-  assert.equal(playableExtension("mkv"), null);
-  assert.equal(playableExtension("avi"), null);
+  assert.equal(playableExtension("mkv"), "mkv");
+  assert.equal(playableExtension("avi"), "avi");
   const titles = titlesFromVodStreams([
     { name: "Playable Feature", stream_id: 4242, stream_icon: "http://img.example/a.jpg", container_extension: "mp4" },
     { name: "Matroska", stream_id: 99, container_extension: "mkv" },
     { name: "Avi", stream_id: 100, container_extension: "avi" },
     { name: "Phone Clip", stream_id: 4243, container_extension: "m4v" },
   ], demo);
-  assert.deepEqual(titles.map((title) => title.id), ["4242", "4243"]);
+  assert.deepEqual(titles.map((title) => title.id), ["4242", "99", "100", "4243"]);
+  assert.equal(titles[1].url, "http://panel.example:8080/movie/demo/p%40ss%2Fword/99.mkv");
   assert.equal(titles[0].url, "http://panel.example:8080/movie/demo/p%40ss%2Fword/4242.mp4");
   assert.equal(xtreamAssetUrl(demo, "series", 8801, "mp4"), "http://panel.example:8080/series/demo/p%40ss%2Fword/8801.mp4");
 });
@@ -220,7 +221,7 @@ test("series info keeps mp4 episodes in season order", () => {
       ],
     },
   }, demo);
-  assert.deepEqual(episodes.map((episode) => episode.id), ["10", "20"]);
+  assert.deepEqual(episodes.map((episode) => episode.id), ["10", "11", "20"]);
   assert.equal(episodes[0].detail, "S01E01");
   assert.equal(episodes[0].poster, "http://img.example/p.jpg");
   assert.equal(episodes[0].url, "http://panel.example:8080/series/demo/p%40ss%2Fword/10.mp4");
@@ -242,7 +243,7 @@ test("movie category fetch asks only for that category", async () => {
   const port = (server.address() as AddressInfo).port;
   try {
     const titles = await fetchVodTitles({ server: `http://127.0.0.1:${port}`, username: "demo", password: "secret" }, "7");
-    assert.equal(titles.length, 1);
+    assert.deepEqual(titles.map((title) => title.extension), ["mp4", "flv"]);
     assert.equal(titles[0].id, "555");
     assert.deepEqual(seen, ["get_vod_streams:7"]);
   } finally {

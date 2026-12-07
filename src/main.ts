@@ -8,6 +8,7 @@ import {
   fetchSeriesEpisodes,
   fetchSeriesTitles,
   fetchVodCategories,
+  browserNativeExtension,
   fetchVodTitles,
   fetchXtreamLive,
   groupByGroup,
@@ -56,6 +57,7 @@ const els = {
   channelName: $<HTMLElement>("#channel-name"),
   channelSub: $<HTMLElement>("#channel-sub"),
   relayTag: $<HTMLElement>("#relay-tag"),
+  codecTag: $<HTMLElement>("#codec-tag"),
   relayUrl: $<HTMLInputElement>("#relay-url"),
   canvasMode: $<HTMLInputElement>("#canvas-mode"),
   wasmMode: $<HTMLInputElement>("#wasm-mode"),
@@ -561,6 +563,11 @@ function setRelayTag(on: boolean): void {
   els.relayTag.hidden = !on;
 }
 
+function setCodecTag(text: string): void {
+  els.codecTag.textContent = text;
+  els.codecTag.hidden = !text;
+}
+
 /** Direct URL first. A fatal error or 8s with no media retries once through the relay. */
 function startChannel(ch: Channel, forceRelay = false): void {
   const gen = ++playGen;
@@ -568,6 +575,7 @@ function startChannel(ch: Channel, forceRelay = false): void {
   mediaStarted = false;
   playingFile = null;
   setSeekVisible(false);
+  setCodecTag("");
 
   const base = readRelayBase(localStorage);
   const viaRelay = !!base && (forceRelay || relayNeeded(sessionStorage, ch.url));
@@ -631,14 +639,21 @@ function playFile(title: CatalogTitle, progressId: string): void {
   playingFile = { id: progressId };
   const resume = readProgress(localStorage, progressId);
   const url = relayedUrl(base, title.url);
+  const nativeFile = browserNativeExtension(title.extension);
+  const wasmPreferred = localStorage.getItem(LS_WASM) === "1";
+  const useWasm = wasmPreferred || !nativeFile;
   setRelayTag(true);
   setSeekVisible(true);
+  setCodecTag(title.extension ? title.extension.toUpperCase() : "");
   els.title.textContent = title.name;
   els.channelName.textContent = title.name;
-  els.channelSub.textContent = title.detail || "movie";
+  els.channelSub.textContent = title.detail || (nativeFile ? "movie" : `${title.extension.toUpperCase()} · WASM`);
   els.listView.hidden = true;
   els.playerView.hidden = false;
   updateBack();
+  if (!nativeFile && !wasmPreferred) {
+    setStatus(`${title.extension.toUpperCase()} does not play in the browser video element. Using the WASM player.`);
+  }
 
   const fail = (message: string): void => {
     if (gen !== playGen) return;
@@ -647,12 +662,11 @@ function playFile(title: CatalogTitle, progressId: string): void {
   };
   onPlaybackFailure = fail;
 
-  const useWasm = localStorage.getItem(LS_WASM) === "1";
   if (useWasm) {
     wasmPlayer.setMuted(player.muted);
     player.stop();
     setWasmUi(true);
-    els.channelSub.textContent = "WASM beta · via relay";
+    els.channelSub.textContent = nativeFile ? "WASM · via relay" : `${title.extension.toUpperCase()} · WASM · via relay`;
     updateMuteUI();
     void wasmPlayer.loadMp4(url, resume).catch((err) => {
       if (gen !== playGen) return;
@@ -685,6 +699,7 @@ function showList(): void {
   window.clearTimeout(stallTimer);
   setRelayTag(false);
   setSeekVisible(false);
+  setCodecTag("");
   playingFile = null;
   player.stop();
   wasmPlayer.stop();
@@ -802,6 +817,10 @@ window.addEventListener("player:error", (e) => {
   onPlaybackFailure(errorMessage(detail));
 });
 
+window.addEventListener("wasm:codec", (event) => {
+  const detail = (event as CustomEvent).detail as { label?: string } | undefined;
+  if (detail?.label) setCodecTag(detail.label);
+});
 window.addEventListener("wasm:media", markMedia);
 window.addEventListener("wasm:progress", (event) => {
   if (!playingFile || !wasmActive) return;

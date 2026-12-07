@@ -103,11 +103,13 @@ Categories load first. Opening a category fetches only that category
 MP4 and M4V titles are shown; mkv, avi, mpg, and flv are not. An opened
 category with nothing playable says so.
 
-Movie and episode files always play through the stream relay, because the
-panel redirects them to plain HTTP. Native playback uses the video element,
-including canvas in-motion mode, with a seek bar. Resume position is saved per
-title. When WASM beta is on, the movie player demuxes the MP4 in libav using
-Range reads so it can start and seek without downloading the whole file.
+Every non-adult, non-4K movie and episode is listed, whatever the container.
+MP4, M4V, and MOV play in the browser video element (canvas in-motion included)
+with a seek bar. MKV, AVI, MPEG-TS, FLV, and the rest play in the WASM player,
+which demuxes them with HTTP Range reads through the relay. The overlay shows
+the video codec, audio codec, and container. HEVC is labeled "may be slow".
+H.264, AAC, MP3, Opus, AC-3, and E-AC-3 are the audio/video codecs the WASM
+build includes. Resume position is saved per title.
 
 ## Default channel list
 

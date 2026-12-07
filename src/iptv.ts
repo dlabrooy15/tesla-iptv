@@ -225,11 +225,16 @@ export function categoryBlocked(name: string): boolean {
   return /adult|\bxxx\b|porn|erotic|18\s*\+|\b4k\b|\buhd\b|2160\s*p/i.test(name);
 }
 
-/** Browser playback is MP4/M4V only. mkv, avi, mpg, and flv stay hidden. */
+/** Any container extension the panel reports. Empty or odd values are dropped. */
 export function playableExtension(extension: unknown): string | null {
   const ext = String(extension ?? "").trim().toLowerCase().replace(/^\./, "");
-  if (ext === "mp4" || ext === "m4v") return ext;
-  return null;
+  if (!/^[a-z0-9]{1,8}$/.test(ext)) return null;
+  return ext;
+}
+
+/** The browser video element can play these directly. Everything else needs WASM. */
+export function browserNativeExtension(extension: string): boolean {
+  return extension === "mp4" || extension === "m4v" || extension === "mov";
 }
 
 function categoryRows(value: unknown): CatalogCategory[] {

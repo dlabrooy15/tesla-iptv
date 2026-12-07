@@ -21,7 +21,7 @@ function loadLibAV(): Promise<void> {
   window.LibAV = { base };
   libavLoader = new Promise<void>((resolve, reject) => {
     const script = document.createElement("script");
-    script.src = `${base}/libav-6.10.9.0-h264-poc.js`;
+    script.src = `${base}/libav-6.10.9.0-vod.js`;
     script.onload = () => resolve();
     script.onerror = () => reject(new Error("Could not load libav.js H.264 runtime"));
     document.head.append(script);
@@ -1251,6 +1251,7 @@ export class WasmHlsPlayer {
   private mediaDuration = 0;
   private mediaTime = 0;
   private seekSeconds: number | null = null;
+  private pcm: PcmOutput | null = null;
 
   get duration(): number {
     return this.mediaDuration;
@@ -1294,6 +1295,7 @@ export class WasmHlsPlayer {
   setMuted(muted: boolean): void {
     this.isMuted = muted;
     this.audio?.setMuted(muted);
+    this.pcm?.setMuted(muted);
   }
 
   get muted(): boolean {
@@ -1309,6 +1311,8 @@ export class WasmHlsPlayer {
     this.wakeDecode = null;
     this.audio?.stop();
     this.audio = null;
+    this.pcm?.stop();
+    this.pcm = null;
     this.renderer?.clear();
     if (this.libav?.terminate) {
       try {
@@ -2043,7 +2047,7 @@ export class WasmHlsPlayer {
     await libav.mkblockreaderdev(readerName, fileSize);
     if (generation !== this.generation || signal.aborted) return;
 
-    emitStatus({ message: `WASM beta: demuxing MP4 · ${(fileSize / 1024 / 1024).toFixed(0)} MiB` });
+    emitStatus({ message: `WASM beta: demuxing · ${(fileSize / 1024 / 1024).toFixed(0)} MiB` });
     const [formatContext, streams] = await libav.ff_init_demuxer_file(readerName);
     if (generation !== this.generation) return;
 
@@ -2054,16 +2058,36 @@ export class WasmHlsPlayer {
     const audioType = typeof libav.AVMEDIA_TYPE_AUDIO === "number" ? libav.AVMEDIA_TYPE_AUDIO : 1;
     const audioIndex = streams.findIndex((candidate: any) => Number(candidate.codec_type) === audioType);
     const audioStream = audioIndex >= 0 ? streams[audioIndex] : null;
-    if (this.audio && audioStream) {
+    const videoCodec = String(await libav.avcodec_get_name(stream.codec_id) || "video");
+    const audioCodec = audioStream ? String(await libav.avcodec_get_name(audioStream.codec_id) || "") : "";
+    const container = (url.split("?")[0].split(".").pop() || "file").split("/").pop() || "file";
+    const hevc = /hevc|h265/i.test(videoCodec);
+    const codecLabel = [videoCodec.toUpperCase(), audioCodec ? audioCodec.toUpperCase() : "", container.toUpperCase()]
+      .filter(Boolean)
+      .join(" · ") + (hevc ? " · may be slow" : "");
+    window.dispatchEvent(new CustomEvent("wasm:codec", { detail: { label: codecLabel, video: videoCodec, audio: audioCodec } }));
+    let audioDecoder: { context: any; packet: any; frame: any } | null = null;
+    const libavAudio = ["mp3", "mp2", "opus", "ac3", "eac3"].includes(audioCodec);
+    if (this.audio && audioStream && audioCodec === "aac") {
       try {
-        const [codecName, audioCodecpar] = await Promise.all([
-          libav.avcodec_get_name(audioStream.codec_id),
-          libav.ff_copyout_codecpar(audioStream.codecpar),
-        ]);
-        await this.audio.prepare(codecName, audioCodecpar, "mp4");
+        const audioCodecpar = await libav.ff_copyout_codecpar(audioStream.codecpar);
+        await this.audio.prepare(audioCodec, audioCodecpar, "mp4");
       } catch (error) {
         this.audio.disable(`native audio setup failed: ${error instanceof Error ? error.message : String(error)}`);
       }
+    } else if (audioStream && libavAudio) {
+      this.audio?.disable(`${audioCodec} via libav`);
+      try {
+        const [, audioContext, audioPacket, audioFrame] = await libav.ff_init_decoder(audioStream.codec_id, {
+          codecpar: audioStream.codecpar,
+        });
+        audioDecoder = { context: audioContext, packet: audioPacket, frame: audioFrame };
+        this.pcm = new PcmOutput(this.isMuted);
+      } catch (error) {
+        emitStatus({ message: `Audio decoder failed (${audioCodec}): ${error instanceof Error ? error.message : String(error)}` });
+      }
+    } else if (audioStream) {
+      this.audio?.disable(`audio ${audioCodec || "unknown"} not decoded`);
     } else {
       this.audio?.disable("no audio track");
     }
@@ -2071,11 +2095,10 @@ export class WasmHlsPlayer {
     const tbNum = stream.time_base_num || 1;
     const tbDen = stream.time_base_den || 1;
     // libav.js already converts AVStream.duration into seconds.
-    const streamSeconds = Number(stream.duration);
-    const durationTicks = Number(stream.duration_time_base);
-    this.mediaDuration = Number.isFinite(streamSeconds) && streamSeconds > 0.05
-      ? streamSeconds
-      : (Number.isFinite(durationTicks) && durationTicks > 0 ? durationTicks * tbNum / tbDen : 0);
+    const saneDuration = (value: number): number =>
+      Number.isFinite(value) && value > 0.05 && value < 48 * 3600 ? value : 0;
+    this.mediaDuration = saneDuration(Number(stream.duration))
+      || saneDuration(Number(stream.duration_time_base) * tbNum / tbDen);
 
     const [, codecContext, packet, frame] = await libav.ff_init_decoder(stream.codec_id, {
       codecpar: stream.codecpar,
@@ -2093,10 +2116,16 @@ export class WasmHlsPlayer {
       if (this.seekSeconds === null) return;
       const target = this.seekSeconds;
       this.seekSeconds = null;
-      const ts = Math.round(target * tbDen / tbNum);
+      const ts = Math.max(0, Math.round(target * tbDen / tbNum));
       const flags = typeof libav.AVSEEK_FLAG_BACKWARD === "number" ? libav.AVSEEK_FLAG_BACKWARD : 1;
-      await libav.av_seek_frame(formatContext, videoIndex, ts, flags);
+      // libav.js takes a 64-bit timestamp as (low, high) before the flags.
+      const seekResult = await libav.av_seek_frame(formatContext, videoIndex, ts >>> 0, Math.floor(ts / 4294967296), flags);
+      if (typeof seekResult === "number" && seekResult < 0) {
+        throw new Error(`av_seek_frame ${seekResult}`);
+      }
       await libav.avcodec_flush_buffers(codecContext);
+      if (audioDecoder) await libav.avcodec_flush_buffers(audioDecoder.context);
+      this.pcm?.reset();
       queue.length = 0;
       anchorMedia = null;
       this.mediaTime = target;
@@ -2152,9 +2181,26 @@ export class WasmHlsPlayer {
       }
       const [result, packets] = await libav.ff_read_frame_multi(formatContext, packet, { limit: 256 * 1024 });
       if (generation !== this.generation) break;
-      if (audioStream && this.audio) {
+      const audioPackets = packets[audioIndex] || [];
+      if (audioDecoder && this.pcm && audioPackets.length) {
         try {
-          await this.audio.pushPackets(packets[audioIndex] || [], audioStream, libav);
+          const samples = await libav.ff_decode_multi(
+            audioDecoder.context,
+            audioDecoder.packet,
+            audioDecoder.frame,
+            audioPackets,
+            {},
+          );
+          for (const sample of samples) this.pcm.push(sample);
+        } catch (error) {
+          this.pcm.stop();
+          this.pcm = null;
+          audioDecoder = null;
+          emitStatus({ message: `Audio decode failed: ${error instanceof Error ? error.message : String(error)}` });
+        }
+      } else if (audioStream && this.audio && audioCodec === "aac") {
+        try {
+          await this.audio.pushPackets(audioPackets, audioStream, libav);
         } catch (error) {
           this.audio.disable(`native audio failed: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -2175,6 +2221,77 @@ export class WasmHlsPlayer {
         break;
       }
     }
+  }
+}
+
+/** Schedules libav-decoded PCM (MP3, Opus, AC-3, E-AC-3) on the speaker. */
+class PcmOutput {
+  private context: AudioContext | null = null;
+  private gain: GainNode | null = null;
+  private nextTime = 0;
+  private sources: AudioBufferSourceNode[] = [];
+
+  constructor(muted: boolean) {
+    const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return;
+    this.context = new Ctor();
+    this.gain = this.context.createGain();
+    this.gain.gain.value = muted ? 0 : 1;
+    this.gain.connect(this.context.destination);
+    this.nextTime = this.context.currentTime;
+    void this.context.resume().catch(() => {});
+  }
+
+  setMuted(muted: boolean): void {
+    if (this.gain) this.gain.gain.value = muted ? 0 : 1;
+  }
+
+  reset(): void {
+    for (const source of this.sources) {
+      try { source.stop(); } catch { /* already ended */ }
+    }
+    this.sources = [];
+    if (this.context) this.nextTime = this.context.currentTime;
+  }
+
+  stop(): void {
+    this.reset();
+    void this.context?.close().catch(() => {});
+    this.context = null;
+    this.gain = null;
+  }
+
+  push(frame: { format?: number; data?: any; nb_samples?: number; channels?: number; sample_rate?: number }): void {
+    if (!this.context || !this.gain || !frame?.nb_samples || !frame.data) return;
+    const samples = frame.nb_samples;
+    const planar = Array.isArray(frame.data);
+    const channels = frame.channels || (planar ? frame.data.length : 1);
+    const rate = frame.sample_rate || 48000;
+    const buffer = this.context.createBuffer(channels, samples, rate);
+    const floatPlane = frame.format === 8 || frame.format === 3;
+    const intPlane = frame.format === 6 || frame.format === 1;
+    for (let channel = 0; channel < channels; channel++) {
+      const out = buffer.getChannelData(channel);
+      const source = planar ? frame.data[channel] : frame.data;
+      if (!source) continue;
+      if (floatPlane && planar) {
+        out.set(source.subarray ? source.subarray(0, samples) : source);
+      } else if (floatPlane) {
+        for (let i = 0; i < samples; i++) out[i] = source[i * channels + channel];
+      } else if (intPlane && planar) {
+        for (let i = 0; i < samples; i++) out[i] = source[i] / 32768;
+      } else if (intPlane) {
+        for (let i = 0; i < samples; i++) out[i] = source[i * channels + channel] / 32768;
+      }
+    }
+    const node = this.context.createBufferSource();
+    node.buffer = buffer;
+    node.connect(this.gain);
+    const start = Math.max(this.context.currentTime + 0.05, this.nextTime);
+    node.start(start);
+    this.nextTime = start + samples / rate;
+    this.sources.push(node);
+    if (this.sources.length > 32) this.sources.splice(0, this.sources.length - 32);
   }
 }
 
