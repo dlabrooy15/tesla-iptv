@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite --host --port 5173",
     "build": "vite build",
-    "preview": "vite preview --host --port 4173"
+    "preview": "vite preview --host --port 4173",
+    "build:dev": "vite build --base=/tesla-iptv/dev/"
   },
   "dependencies": {
     "hls.js": "^1.5.13"
