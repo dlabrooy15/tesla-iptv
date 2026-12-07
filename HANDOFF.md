@@ -31,3 +31,9 @@ Live HLS now selects a supported audio stream and decodes it with libav into the
 ## Catalog search
 
 Movies and TV Shows now load their full title lists for search from the category screen. A normalized token index is cached in memory and IndexedDB for eight hours; stale entries display immediately while refreshing. Search results are limited to 100 and use the existing playback and episode paths. Only titles in allowed categories are indexed, with adult and 4K title names also excluded. Search clears back to categories. The IndexedDB cache stores no movie playback URLs; account keys are hashed. Run `npx vitest run src/catalog-search.test.ts` for index/filter tests. The existing Tesla Drive and playback validation limitations above still apply.
+
+## HEVC and sync update
+
+Movie playback now derives an HEVC WebCodecs hvc1 configuration from the container's HEVC configuration record and retains libav fallback. The checked-in 4.7 MiB runtime already contains the HEVC decoder. A synthetic 640×360 HEVC/AC-3 Matroska sample played through libav in headless Chrome at 23.8 fps with one presentation drop and 585 nonzero scheduled audio buffers in 16 seconds; WebCodecs HEVC was unavailable in that browser. This does not establish HEVC hardware decoding or Tesla Drive playback.
+
+Concurrent 65-second Marshals measurements showed WebCodecs 20.94 fps / 43 presentation drops and libav 21.18 fps / 26 drops. Scheduled A/V offset averaged -2.9 ms and -1.9 ms, with maximum absolute sampled offsets 104.8 ms and 80.2 ms respectively. These are timestamp-based scheduling measurements, not independently measured audible sync, and concurrent load affected frame rate. Hardware preference does not establish hardware acceleration. ABC East and Fox News live WASM tests on the local dev build drew frames and scheduled nonzero audio; verify actual sound and Drive behavior in the car.

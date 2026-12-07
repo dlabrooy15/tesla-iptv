@@ -2218,8 +2218,25 @@ export class WasmHlsPlayer {
     const codecpar = await libav.ff_copyout_codecpar(stream.codecpar);
     const extra = codecpar.extradata as Uint8Array | undefined;
     const decoderPreference = localStorage.getItem("tesla-iptv.decoder") || "auto";
-    if (decoderPreference !== "software" && videoCodec === "h264" && typeof VideoDecoder !== "undefined" && extra && extra.length >= 4 && extra[0] === 1) {
-      const codec = `avc1.${Array.from(extra.slice(1, 4), (n: number) => n.toString(16).padStart(2, "0")).join("")}`;
+    // HEVCDecoderConfigurationRecord supplies the RFC 6381 profile, compatibility,
+    // tier, level and constraint fields required by WebCodecs (hvc1 format).
+    let webCodec = "";
+    if (extra && extra[0] === 1 && videoCodec === "h264" && extra.length >= 4) {
+      webCodec = `avc1.${Array.from(extra.slice(1, 4), (n: number) => n.toString(16).padStart(2, "0")).join("")}`;
+    } else if (extra && extra[0] === 1 && videoCodec === "hevc" && extra.length >= 23) {
+      const space = ["", "A", "B", "C"][extra[1] >> 6];
+      const profile = extra[1] & 31;
+      let compatibility = 0;
+      for (let bit = 0; bit < 32; bit++) {
+        if (extra[2 + (bit >> 3)] & (0x80 >> (bit & 7))) compatibility += 2 ** bit;
+      }
+      const constraints = Array.from(extra.slice(6, 12));
+      while (constraints.length && constraints[constraints.length - 1] === 0) constraints.pop();
+      const suffix = constraints.map(n => `.${n.toString(16).toUpperCase().padStart(2, "0")}`).join("");
+      webCodec = `hvc1.${space}${profile}.${compatibility.toString(16).toUpperCase()}.${extra[1] & 32 ? "H" : "L"}${extra[12]}${suffix}`;
+    }
+    if (decoderPreference !== "software" && webCodec && typeof VideoDecoder !== "undefined" && extra) {
+      const codec = webCodec;
       let config: VideoDecoderConfig = { codec, description: extra, hardwareAcceleration: "prefer-hardware" };
       try {
         if (!(await VideoDecoder.isConfigSupported(config)).supported) config = { ...config, hardwareAcceleration: "no-preference" };
