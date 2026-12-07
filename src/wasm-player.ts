@@ -1001,6 +1001,7 @@ class YuvRenderer {
   private textureSizes: Array<[number, number] | null> = [null, null, null];
   private scratchPlanes: Array<Uint8Array | null> = [null, null, null];
   private isHdUniform: WebGLUniformLocation | null;
+  private rgbUniform: WebGLUniformLocation | null;
   private lastIsHd: boolean | null = null;
   private viewportKey = "";
   private cssWidth = 0;
@@ -1052,7 +1053,9 @@ class YuvRenderer {
       uniform sampler2D uTex;
       uniform sampler2D vTex;
       uniform float uIsHd;
+      uniform float uRgb;
       void main() {
+        if (uRgb > 0.5) { gl_FragColor = texture2D(yTex, vUV); return; }
         float y = (texture2D(yTex, vUV).r - 0.062745) * 1.164384;
         float u = (texture2D(uTex, vUV).r - 0.501961) * 1.138393;
         float v = (texture2D(vTex, vUV).r - 0.501961) * 1.138393;
@@ -1092,6 +1095,7 @@ class YuvRenderer {
     this.program = program;
     gl.useProgram(program);
     this.isHdUniform = gl.getUniformLocation(program, "uIsHd");
+    this.rgbUniform = gl.getUniformLocation(program, "uRgb");
 
     const buffer = gl.createBuffer();
     if (!buffer) throw new Error("Could not create WebGL buffer");
@@ -1179,7 +1183,19 @@ class YuvRenderer {
     }
   }
 
+  renderVideoFrame(frame: VideoFrame): void {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.textures[0]);
+    if (this.gl2) this.gl2.pixelStorei(this.gl2.UNPACK_ROW_LENGTH, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+    this.textureSizes[0] = null;
+    gl.uniform1f(this.rgbUniform, 1);
+    this.draw(frame.displayWidth, frame.displayHeight);
+  }
+
   render(frame: any): void {
+    this.gl.uniform1f(this.rgbUniform, 0);
     if (frame.format !== 0) {
       throw new Error(`WASM beta currently requires YUV420P; decoder returned pixel format ${frame.format}`);
     }
@@ -1199,6 +1215,10 @@ class YuvRenderer {
       this.lastIsHd = isHd;
     }
 
+    this.draw(width, height);
+  }
+
+  private draw(width: number, height: number): void {
     if (this.cssWidth <= 0 || this.cssHeight <= 0) {
       this.cssWidth = this.canvas.clientWidth;
       this.cssHeight = this.canvas.clientHeight;
@@ -2141,7 +2161,31 @@ export class WasmHlsPlayer {
       time_base: [tbNum, tbDen],
     });
 
-    const queue: Array<{ frame: any; mediaSeconds: number | null }> = [];
+    const queue: Array<{ frame: any; mediaSeconds: number | null; web?: boolean }> = [];
+    let webDecoder: VideoDecoder | null = null;
+    let webFailed = false;
+    let decoderEpoch = 0;
+    let webConfig: VideoDecoderConfig | null = null;
+    const clearQueue = () => { for (const item of queue) if (item.web) item.frame.close(); queue.length = 0; };
+    const codecpar = await libav.ff_copyout_codecpar(stream.codecpar);
+    const extra = codecpar.extradata as Uint8Array | undefined;
+    if (videoCodec === "h264" && typeof VideoDecoder !== "undefined" && extra && extra.length >= 4 && extra[0] === 1) {
+      const codec = `avc1.${Array.from(extra.slice(1, 4), (n: number) => n.toString(16).padStart(2, "0")).join("")}`;
+      let config: VideoDecoderConfig = { codec, description: extra, hardwareAcceleration: "prefer-hardware" };
+      try {
+        if (!(await VideoDecoder.isConfigSupported(config)).supported) config = { ...config, hardwareAcceleration: "no-preference" };
+        if ((await VideoDecoder.isConfigSupported(config)).supported) {
+          const epoch = decoderEpoch;
+          webDecoder = new VideoDecoder({ output: frame => {
+            if (generation !== this.generation || epoch !== decoderEpoch) { frame.close(); return; }
+            queue.push({ frame, mediaSeconds: frame.timestamp / 1e6, web: true });
+          }, error: () => { webFailed = true; } });
+          webDecoder.configure(config);
+          webConfig = config;
+        }
+      } catch { webDecoder?.close(); webDecoder = null; }
+    }
+    const decoderName = () => webDecoder ? "WebCodecs" : "libav";
     let anchorMedia: number | null = null;
     let anchorWall = 0;
     let presented = false;
@@ -2165,7 +2209,8 @@ export class WasmHlsPlayer {
       await libav.avcodec_flush_buffers(codecContext);
       if (audioDecoder) await libav.avcodec_flush_buffers(audioDecoder.context);
       this.pcm?.reset();
-      queue.length = 0;
+      clearQueue();
+      if (webDecoder && webDecoder.state !== "closed") { webDecoder.reset(); webDecoder.configure(webConfig!); }
       anchorMedia = null;
       this.mediaTime = target;
     };
@@ -2175,7 +2220,8 @@ export class WasmHlsPlayer {
       if (!this.isPaused && queue.length) {
         while (queue.length > 1 && anchorMedia !== null && queue[1].mediaSeconds !== null &&
           anchorWall + (queue[1].mediaSeconds! - anchorMedia) * 1000 < now - 40) {
-          queue.shift();
+          const discarded = queue.shift();
+          if (discarded?.web) discarded.frame.close();
           dropped++;
         }
         const head = queue[0];
@@ -2187,7 +2233,8 @@ export class WasmHlsPlayer {
         const due = anchorWall + ((media ?? anchorMedia) - anchorMedia) * 1000;
         if (now + 12 >= due) {
           queue.shift();
-          this.renderer?.render(head.frame);
+          if (head.web) { try { this.renderer?.renderVideoFrame(head.frame); } finally { head.frame.close(); } }
+          else this.renderer?.render(head.frame);
           displayed++;
           if (media !== null) this.mediaTime = media;
           if (!presented) {
@@ -2198,7 +2245,7 @@ export class WasmHlsPlayer {
       }
       if (now - lastProgressAt > 250) {
         lastProgressAt = now;
-        emitStatus({ message: `${codecLabel} · ${(displayed / Math.max(0.001, (now - statsStart) / 1000)).toFixed(1)} fps · ${dropped} dropped`, frames: displayed, displayFps: displayed / Math.max(0.001, (now - statsStart) / 1000), droppedFrames: dropped });
+        emitStatus({ message: `${codecLabel} · ${decoderName()} · ${(displayed / Math.max(0.001, (now - statsStart) / 1000)).toFixed(1)} fps · ${dropped} dropped`, frames: displayed, displayFps: displayed / Math.max(0.001, (now - statsStart) / 1000), droppedFrames: dropped });
         window.dispatchEvent(new CustomEvent("wasm:progress", {
           detail: { current: this.mediaTime, duration: this.mediaDuration },
         }));
@@ -2208,6 +2255,13 @@ export class WasmHlsPlayer {
     requestAnimationFrame(present);
 
     while (generation === this.generation && !signal.aborted) {
+      if (webFailed) {
+        decoderEpoch++;
+        if (webDecoder && webDecoder.state !== "closed") webDecoder.close();
+        webDecoder = null;
+        webFailed = false;
+        this.seekSeconds = this.mediaTime;
+      }
       if (this.isPaused && this.seekSeconds === null) {
         await sleep(40, signal);
         continue;
@@ -2221,7 +2275,7 @@ export class WasmHlsPlayer {
         }
         continue;
       }
-      if (queue.length >= 8) {
+      if (queue.length + (webDecoder?.decodeQueueSize || 0) >= 8) {
         await sleep(20, signal);
         continue;
       }
@@ -2253,20 +2307,32 @@ export class WasmHlsPlayer {
       }
       const videoPackets = packets[videoIndex] || [];
       if (videoPackets.length) {
-        const frames = await libav.ff_decode_multi(codecContext, packet, frame, videoPackets, {
-          copyoutFrame: "video",
-        });
-        for (const decoded of frames) {
-          const pts = frameTimestamp(libav, decoded);
-          const mediaSeconds = pts !== null && tbDen ? pts * tbNum / tbDen : null;
-          queue.push({ frame: decoded, mediaSeconds });
+        if (webDecoder) {
+          try {
+            for (const pkt of videoPackets) {
+              const timestamp = packetTimestampUs(libav, pkt, stream);
+              if (timestamp === null) continue;
+              webDecoder.decode(new EncodedVideoChunk({ type: (pkt.flags & 1) ? "key" : "delta", timestamp, data: pkt.data }));
+            }
+          } catch { webFailed = true; }
+        } else {
+          const frames = await libav.ff_decode_multi(codecContext, packet, frame, videoPackets, { copyoutFrame: "video" });
+          for (const decoded of frames) {
+            const pts = frameTimestamp(libav, decoded);
+            queue.push({ frame: decoded, mediaSeconds: pts !== null && tbDen ? pts * tbNum / tbDen : null });
+          }
         }
       }
       if (result === libav.AVERROR_EOF && !videoPackets.length) {
+        if (webDecoder && webDecoder.state === "configured") await webDecoder.flush().catch(() => { webFailed = true; });
+        if (webFailed) continue;
+        while (queue.length && generation === this.generation && !signal.aborted) await sleep(20, signal);
         emitStatus({ message: "WASM beta: movie ended" });
         break;
       }
     }
+    if (webDecoder && webDecoder.state !== "closed") webDecoder.close();
+    clearQueue();
   }
 }
 

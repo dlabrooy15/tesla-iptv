@@ -9,3 +9,7 @@ Remaining work: investigate WebCodecs acceleration, sustained playback and audio
 The workflow now refuses non-main runs and no longer mutates or pushes source. Its next main build configuration includes FLAC and MPEG-4 Part 2 decoders, but the checked-in dev runtime has not been rebuilt and still lacks them. Movie audio track selection now recognizes FLAC, and WebAudio PCM conversion handles 32-bit FLAC samples as well as the other common FFmpeg sample formats. These changes do not by themselves establish working FLAC or AVI playback.
 
 Next: build the pinned libav runtime with the updated decoder configuration and deploy it with dev; implement and test WebCodecs video with fallback, canvas rendering, seeking and frame cleanup; then measure sync and run the requested playback regressions. Do not promote or run the main workflow without explicit approval.
+
+## Current session
+
+The dev movie path now tries WebCodecs H.264 with the demuxed AVC configuration, preferring hardware and falling back to browser decoding or libav. VideoFrames are uploaded to WebGL and closed; audio remains WebAudio. A headless Chrome Marshals run selected WebCodecs (hardware preference unsupported in that environment), displayed frames and scheduled nonzero AC-3 audio. A runtime rebuild with FLAC, MPEG-4 Part 2 and MP3 is in progress. Validate fallback, seeking, sync and the rebuilt codecs before relying on these paths. No workflow files are changed in this session; the workflow correction is saved outside the repository.
