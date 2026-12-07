@@ -84,6 +84,16 @@ keeps only the `http(s)` origin and path. Open the link once. After that,
 https://dlabrooy15.github.io/tesla-iptv/ reloads live channels from the panel.
 The settings gear on the phone can generate this link for you.
 
+### Stream relay
+
+Some panels answer `/live/USER/PASS/{id}.m3u8` with a 302 to a plain `http://` server.
+The HTTPS page blocks that as mixed content. Settings → **Stream relay** defaults to
+`https://tesla-iptv-relay.dexter-ltkrm.workers.dev` (clear the field to turn it off).
+Playback tries the direct URL first. A fatal load or network error, or no media for
+about 8 seconds, retries once as `{relay}/?u=<encoded stream url>`. The player
+remembers that channel for the rest of the browser session and shows **via relay**.
+The same fallback applies to canvas, native video, and the WASM beta.
+
 ## Default channel list
 
 The app ships with a bundled default playlist (`public/channels.m3u`) of

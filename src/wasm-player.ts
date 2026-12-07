@@ -1,3 +1,5 @@
+import { relayBaseOf, resolveMediaUrl } from "./relay";
+
 declare global {
   interface Window {
     LibAV?: {
@@ -86,7 +88,7 @@ async function probePlaylist(url: string, signal?: AbortSignal): Promise<HlsProb
     const uri = lines.slice(i + 1).find((line) => !line.startsWith("#"));
     if (uri) {
       variants.push({
-        url: new URL(uri, response.url || url).href,
+        url: resolveMediaUrl(url, response.url || url, uri),
         bandwidth,
         codecs,
         width,
@@ -102,7 +104,8 @@ async function probePlaylist(url: string, signal?: AbortSignal): Promise<HlsProb
       : "unknown";
 
   return {
-    url: response.url || url,
+    // Keep polling the relay URL. response.url can be the upstream HTTP address.
+    url: relayBaseOf(url) ? url : (response.url || url),
     kind,
     status: response.status,
     contentType,
@@ -197,7 +200,7 @@ function parseMediaSegments(probe: HlsProbe): {
     }
     if (/^#EXT-X-MAP:/i.test(line)) {
       const uri = line.match(/URI="([^"]+)"/i)?.[1];
-      if (uri) initUrl = new URL(uri, probe.url).href;
+      if (uri) initUrl = resolveMediaUrl(probe.url, probe.url, uri);
       continue;
     }
     if (/^#EXTINF:/i.test(line)) {
@@ -207,7 +210,7 @@ function parseMediaSegments(probe: HlsProbe): {
     if (line.startsWith("#")) continue;
 
     const sequence = mediaSequence + segments.length;
-    const segmentUrl = new URL(line, probe.url).href;
+    const segmentUrl = resolveMediaUrl(probe.url, probe.url, line);
     segments.push({
       url: segmentUrl,
       duration: pendingDuration,
@@ -1818,8 +1821,11 @@ export class WasmHlsPlayer {
           }
         }
 
-        if (presentedFrames === 1 || presentedAt - lastStatusAt >= 1000) {
-          lastStatusAt = presentedAt;
+          if (presentedFrames === 1) {
+            window.dispatchEvent(new CustomEvent("wasm:media"));
+          }
+          if (presentedFrames === 1 || presentedAt - lastStatusAt >= 1000) {
+            lastStatusAt = presentedAt;
           const windowMs = presentationTimes.length > 1
             ? presentationTimes[presentationTimes.length - 1] - presentationTimes[0]
             : 0;

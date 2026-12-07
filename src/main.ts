@@ -11,6 +11,15 @@ import {
   type XtreamConfig,
 } from "./iptv";
 import { Player } from "./player";
+import {
+  readRelayBase,
+  RELAY_STALL_MS,
+  relayedUrl,
+  relayLogo,
+  relayNeeded,
+  rememberRelay,
+  writeRelayBase,
+} from "./relay";
 import { WasmHlsPlayer } from "./wasm-player";
 
 const $ = <T extends Element>(sel: string): T => document.querySelector(sel) as T;
@@ -32,6 +41,8 @@ const els = {
   playPath: $<SVGPathElement>("#play-icon path"),
   channelName: $<HTMLElement>("#channel-name"),
   channelSub: $<HTMLElement>("#channel-sub"),
+  relayTag: $<HTMLElement>("#relay-tag"),
+  relayUrl: $<HTMLInputElement>("#relay-url"),
   canvasMode: $<HTMLInputElement>("#canvas-mode"),
   wasmMode: $<HTMLInputElement>("#wasm-mode"),
   wasmToggle: $<HTMLElement>("#wasm-toggle"),
@@ -68,6 +79,12 @@ const SEARCH_CAP = 250;
 
 const player = new Player(els.video, els.canvas);
 const wasmPlayer = new WasmHlsPlayer(els.wasmCanvas);
+let playGen = 0;
+let stallTimer = 0;
+let mediaStarted = false;
+let onPlaybackFailure: (message: string) => void = (message) => {
+  setStatus(`Playback error: ${message}`);
+};
 let wasmActive = false;
 let currentChannel: Channel | null = null;
 let channels: Channel[] = [];
@@ -123,9 +140,10 @@ function channelItem(ch: Channel): HTMLLIElement {
 
   const logo = document.createElement("span");
   logo.className = "logo";
-  if (ch.logo) {
+  const logoUrl = relayLogo(readRelayBase(localStorage), ch.logo);
+  if (logoUrl) {
     const img = document.createElement("img");
-    img.src = ch.logo;
+    img.src = logoUrl;
     img.alt = "";
     img.loading = "lazy";
     img.onerror = () => {
@@ -234,46 +252,93 @@ function setWasmUi(enabled: boolean): void {
   els.mute.disabled = false;
 }
 
-function startWasm(ch: Channel): void {
-  wasmPlayer.setMuted(player.muted);
-  player.stop();
-  setWasmUi(true);
-  els.channelSub.textContent = "WASM beta · starting…";
-  updateMuteUI();
-  void wasmPlayer.load(ch.url).catch((err) => {
-    if (!wasmActive) return;
-    const msg = err instanceof Error ? err.message : String(err);
-    els.channelSub.textContent = `WASM error · ${msg}`;
-    window.dispatchEvent(new CustomEvent("player:error", { detail: { message: msg } }));
-  });
+function errorMessage(detail: unknown): string {
+  if (!detail || typeof detail !== "object") return "stream failed";
+  const record = detail as { message?: string; details?: string; error?: { message?: string } };
+  const message = record.message || record.error?.message || "";
+  if (message && !message.includes("://")) return message;
+  if (record.details) return String(record.details);
+  return "stream failed";
 }
 
-function startLegacy(ch: Channel): void {
-  wasmPlayer.stop();
-  setWasmUi(false);
+function markMedia(): void {
+  mediaStarted = true;
+  window.clearTimeout(stallTimer);
+}
+
+function setRelayTag(on: boolean): void {
+  els.relayTag.hidden = !on;
+}
+
+/** Direct URL first. A fatal error or 8s with no media retries once through the relay. */
+function startChannel(ch: Channel, forceRelay = false): void {
+  const gen = ++playGen;
+  window.clearTimeout(stallTimer);
+  mediaStarted = false;
+
+  const base = readRelayBase(localStorage);
+  const viaRelay = !!base && (forceRelay || relayNeeded(sessionStorage, ch.url));
+  const url = viaRelay ? relayedUrl(base, ch.url) : ch.url;
+  setRelayTag(viaRelay);
   els.channelSub.textContent = channelSubLabel(ch);
-  applyLegacyMode();
-  player.load(ch.url);
-  updateMuteUI();
+
+  const fail = (message: string): void => {
+    if (gen !== playGen) return;
+    if (!viaRelay && base) {
+      rememberRelay(sessionStorage, ch.url);
+      els.channelSub.textContent = "Retrying via relay…";
+      startChannel(ch, true);
+      return;
+    }
+    setStatus(`Playback error: ${message}`);
+    if (wasmActive) els.channelSub.textContent = `WASM error · ${message}`;
+  };
+  onPlaybackFailure = fail;
+
+  const useWasm = localStorage.getItem(LS_WASM) === "1";
+  if (useWasm) {
+    wasmPlayer.setMuted(player.muted);
+    player.stop();
+    setWasmUi(true);
+    els.channelSub.textContent = viaRelay ? "WASM beta · via relay" : "WASM beta · starting…";
+    updateMuteUI();
+    void wasmPlayer.load(url).catch((err) => {
+      if (gen !== playGen) return;
+      fail(err instanceof Error ? err.message : String(err));
+    });
+  } else {
+    wasmPlayer.stop();
+    setWasmUi(false);
+    applyLegacyMode();
+    player.load(url);
+    updateMuteUI();
+  }
+
+  if (!viaRelay && base) {
+    stallTimer = window.setTimeout(() => {
+      if (gen !== playGen || mediaStarted) return;
+      rememberRelay(sessionStorage, ch.url);
+      els.channelSub.textContent = "No media yet · trying relay…";
+      startChannel(ch, true);
+    }, RELAY_STALL_MS);
+  }
 }
 
 function showPlayer(ch: Channel): void {
   currentChannel = ch;
   els.title.textContent = ch.name;
   els.channelName.textContent = ch.name;
-  els.channelSub.textContent = channelSubLabel(ch);
   els.listView.hidden = true;
   els.playerView.hidden = false;
   els.back.hidden = false;
-
-  const useWasm = localStorage.getItem(LS_WASM) === "1";
-  if (useWasm) startWasm(ch);
-  else startLegacy(ch);
-
+  startChannel(ch);
   updatePlayUI();
 }
 
 function showList(): void {
+  playGen++;
+  window.clearTimeout(stallTimer);
+  setRelayTag(false);
   player.stop();
   wasmPlayer.stop();
   currentChannel = null;
@@ -329,8 +394,7 @@ els.wasmMode.addEventListener("change", () => {
     setWasmUi(enabled);
     return;
   }
-  if (enabled) startWasm(currentChannel);
-  else startLegacy(currentChannel);
+  startChannel(currentChannel);
   updatePlayUI();
 });
 
@@ -346,17 +410,24 @@ els.fullscreen.addEventListener("click", () => {
 });
 
 els.video.addEventListener("play", updatePlayUI);
+els.video.addEventListener("playing", markMedia);
+els.video.addEventListener("loadeddata", () => {
+  if (els.video.videoWidth > 0 || els.video.readyState >= 2) markMedia();
+});
 els.video.addEventListener("pause", updatePlayUI);
 els.video.addEventListener("volumechange", updateMuteUI);
 
 window.addEventListener("player:error", (e) => {
-  const detail = (e as CustomEvent).detail as { message?: string } | undefined;
-  setStatus(`Playback error: ${detail?.message ?? "stream failed"}`);
+  const detail = (e as CustomEvent).detail;
+  onPlaybackFailure(errorMessage(detail));
 });
 
+window.addEventListener("wasm:media", markMedia);
+
 window.addEventListener("wasm:status", (e) => {
+  const detail = (e as CustomEvent).detail as { message?: string; frames?: number } | undefined;
+  if (detail && typeof detail.frames === "number" && detail.frames > 0) markMedia();
   if (!wasmActive) return;
-  const detail = (e as CustomEvent).detail as { message?: string } | undefined;
   if (detail?.message) els.channelSub.textContent = detail.message;
 });
 
@@ -376,12 +447,18 @@ function readXtream(): XtreamConfig | null {
   }
 }
 
+function persistRelay(): void {
+  writeRelayBase(localStorage, els.relayUrl.value);
+  renderList(els.search.value);
+}
+
 function openSheet(): void {
   els.m3uUrl.value = localStorage.getItem(LS_M3U) ?? "";
   const saved = readXtream();
   els.xtreamServer.value = saved?.server ?? "";
   els.xtreamUser.value = saved?.username ?? "";
   els.xtreamPass.value = saved?.password ?? "";
+  els.relayUrl.value = readRelayBase(localStorage);
   setSheetError("");
   els.sheet.hidden = false;
   els.m3uUrl.focus();
@@ -391,6 +468,7 @@ function closeSheet(): void {
   els.sheet.hidden = true;
 }
 
+els.relayUrl.addEventListener("change", persistRelay);
 els.settings.addEventListener("click", openSheet);
 els.sheetCancel.addEventListener("click", closeSheet);
 els.m3uUrl.addEventListener("keydown", (e) => {

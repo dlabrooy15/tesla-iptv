@@ -24,6 +24,7 @@ export class Player {
   private cssHeight = 0;
   private resizeObserver: ResizeObserver | null = null;
   private lastUrl: string | null = null;
+  private alive = false;
 
   constructor(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
     this.video = video;
@@ -46,8 +47,14 @@ export class Player {
     return this.lastUrl;
   }
 
+  private fail(detail: unknown): void {
+    if (!this.alive) return;
+    window.dispatchEvent(new CustomEvent("player:error", { detail }));
+  }
+
   load(url: string): void {
     this.stop();
+    this.alive = true;
     this.lastUrl = url;
     const v = this.video;
 
@@ -57,9 +64,11 @@ export class Player {
         maxBufferLength: 30,
       });
       this.hls = hls;
+      let mediaRetried = false;
       hls.loadSource(url);
       hls.attachMedia(v);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!this.alive) return;
         void v.play().catch(() => {
           // Unmuted autoplay was blocked (play() runs after the manifest
           // fetch, outside the click gesture). Retry muted so the picture
@@ -69,31 +78,28 @@ export class Player {
         });
       });
       hls.on(Hls.Events.ERROR, (_e, data) => {
-        if (data.fatal) {
-          switch (data.type) {
-            case Hls.ErrorTypes.NETWORK_ERROR:
-              hls.startLoad();
-              break;
-            case Hls.ErrorTypes.MEDIA_ERROR:
-              hls.recoverMediaError();
-              break;
-            default:
-              // Surface fatal errors to the page.
-              window.dispatchEvent(new CustomEvent("player:error", { detail: data }));
-              break;
-          }
+        if (!this.alive || !data.fatal) return;
+        // One in-player recovery for a decode glitch. Network failures,
+        // including mixed-content blocks, surface so the page can try the relay.
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRetried) {
+          mediaRetried = true;
+          hls.recoverMediaError();
+          return;
         }
+        this.fail(data);
       });
     } else if (v.canPlayType("application/vnd.apple.mpegurl")) {
       v.src = url;
+      v.onerror = () => this.fail({ message: "video load failed" });
       v.addEventListener("loadedmetadata", () => {
+        if (!this.alive) return;
         void v.play().catch(() => {
           v.muted = true;
           void v.play().catch(() => {});
         });
       }, { once: true });
     } else {
-      window.dispatchEvent(new CustomEvent("player:error", { detail: { message: "HLS not supported" } }));
+      this.fail({ message: "HLS not supported" });
     }
 
     // Re-apply the current render mode: stop() above cancelled the canvas blit.
@@ -209,12 +215,14 @@ export class Player {
   }
 
   stop(): void {
+    this.alive = false;
     this.stopBlit();
     if (this.hls) {
       this.hls.destroy();
       this.hls = null;
     }
     const v = this.video;
+    v.onerror = null;
     v.pause();
     v.removeAttribute("src");
     v.load();
